@@ -1,0 +1,876 @@
+// Native accessory, not a normal window. Dense system typography, one column,
+// teal remaining-capacity bars, gold only for warnings. Light/dark follow macOS.
+import AppKit
+import SwiftUI
+import ServiceManagement
+import UserNotifications
+
+private enum Scope: String, CaseIterable, Identifiable {
+    case all = "总览", agent = "Agent", web = "网页", api = "API", rewards = "领取", sources = "来源"
+    var id: String { rawValue }
+}
+private struct Source: Identifiable {
+    let id: String, name: String, scope: Scope, origin: String
+    var url: String? = nil
+    var command: String? = nil
+    var grant:Bool { id=="geminiAPI" || id=="openaiAPI" }
+    var browser:Bool { scope == .web || grant || id=="googleBenefits" }
+    var interval:TimeInterval { id=="googleBenefits" ? 3600 : (browser ? 900 : 300) }
+    static let list = [
+        Source(id:"googleBenefits",name:"Google 权益",scope:.rewards,origin:"Google One 与开发者权益 · 只读检查"),
+        Source(id:"codex",name:"Codex",scope:.agent,origin:"Codex CLI · 仅与同一账号的 ChatGPT 共用方案额度",url:"https://chatgpt.com/codex/settings/usage"),
+        Source(id:"grokWeb",name:"Grok",scope:.web,origin:"Chrome 9222 · Grok 账单页 · 明细是已用占比，不是剩余次数",url:"https://grok.com/dashboard/billing"),
+        Source(id:"grok",name:"Grok CLI",scope:.agent,origin:"Grok 官方计费 · 统一计费时与同账号网页共享周额度",command:"grok login --oauth"),
+        Source(id:"geminiAPI",name:"Gemini",scope:.api,origin:"Google Cloud · 开发者月赠金，可用于符合条件的 Gemini API 及其他云服务。不是 Google One 点数。",url:"https://console.cloud.google.com/billing"),
+        Source(id:"openaiAPI",name:"OpenAI",scope:.api,origin:"OpenAI Platform → Credit Grants · 账单原始状态；Inactive 不计入可用余额，与 ChatGPT 周额度分开",url:"https://platform.openai.com/settings/organization/billing/credit-grants"),
+        Source(id:"agy",name:"Antigravity",scope:.agent,origin:"Google · agy usage · 各模型组单独计量，不等同于 Claude 或 OpenAI 订阅",command:"agy login"),
+        Source(id:"gemini",name:"Gemini",scope:.web,origin:"Chrome · Gemini 用量页 · 仅列出明确提供的额度",url:"https://gemini.google.com/usage"),
+        Source(id:"deepseek",name:"DeepSeek",scope:.api,origin:"DeepSeek 官方余额接口 · 各币种单独列出",url:"https://platform.deepseek.com/usage"),
+        Source(id:"workbuddy",name:"WorkBuddy",scope:.web,origin:"Chrome 9222 · 套餐与用量 · 已安装不代表网页登录",url:"https://www.workbuddy.cn/profile/plans-usage"),
+        Source(id:"kimiWeb",name:"Kimi",scope:.web,origin:"Chrome 9222 · Kimi 控制台，与 CLI 分开核对，不合计",url:"https://www.kimi.com/code/console"),
+        Source(id:"minimax",name:"MiniMax",scope:.web,origin:"Chrome 9222 · 国内站 Coding Plan 用量，非设计端点数",url:"https://platform.minimax.cn/console/usage"),
+        Source(id:"chatgpt",name:"ChatGPT",scope:.web,origin:"Chrome 9222 · 设置 → 用量 · 仅与同一账号的 Codex 共用",url:"https://chatgpt.com/settings/usage"),
+        Source(id:"claudeWeb",name:"Claude",scope:.web,origin:"Chrome · Claude 用量页",url:"https://claude.ai/settings/usage"),
+        Source(id:"claude",name:"Claude Code",scope:.agent,origin:"Claude CLI · 仅检查登录状态，订阅额度见网页用量页",command:"claude auth login"),
+        Source(id:"kimi",name:"Kimi Code",scope:.agent,origin:"Kimi Code · 当前 CLI 账号的用量接口",command:"~/.kimi-code/bin/kimi login")
+    ]
+}
+private struct Metric: Decodable {
+    let label: String, percent: Double?, value: String?, negative: Bool?, reset: Double?, resetText: String?
+    let expires: Double?, amountLeft: String?, amountTotal: String?, spent: String?, endDate: String?, startDate:String?, grantStatus:String?, unavailable:Bool?
+    let target:String?, action:String?, offer:Bool?
+    var display: String {
+        if amountLeft != nil, let value {return value}
+        guard let n = percent else { return value ?? "—" }
+        if n > 0 && n < 1 { return "<1%" }
+        if n < 100 && n > 99 { return ">99%" }
+        return "\(Int(n.rounded()))%"
+    }
+    func expired(_ date: Date) -> Bool {
+        if let endDate { return endDate < stamp(date,"yyyy-MM-dd") }
+        return (expires ?? reset).map { $0 <= date.timeIntervalSince1970 } ?? false
+    }
+    func resetLabel(_ now: Date) -> String {
+        if let expires {return expired(now) ? "待确认有效期" : stamp(Date(timeIntervalSince1970:expires),"M/d HH:mm")+" 到期"}
+        guard let t = reset else {
+            guard let s=resetText,!s.isEmpty else{return ""}
+            return s.hasSuffix("后") ? s+"重置" : s+" 重置"
+        }
+        let date=Date(timeIntervalSince1970:t)
+        if expired(now) { return "待确认重置" }
+        let cal=Calendar.autoupdatingCurrent
+        let same=cal.isDate(date,inSameDayAs:now)
+        let next=cal.date(byAdding:.day,value:1,to:now).map { cal.isDate(date,inSameDayAs:$0) } ?? false
+        return (same ? "今天 " : next ? "明天 " : "") + stamp(date, same || next ? "HH:mm" : "M/d HH:mm") + " 重置"
+    }
+}
+private struct Report: Decodable {
+    let id: String, checkedAt: Double, rows: [Metric]?, sub: String?, note: String?, error: String?, stale: Bool?
+    var detected:String? = nil
+    var parts:[Metric]? = nil
+    var sessionScope:String? = nil // transient Chrome context; never saved to defaults or QA output
+    var net:String? = nil
+    var allowance:String? = nil
+    var linked:Bool? = nil
+    var previousWindow:Bool? = nil
+    var playPath:String? = nil
+    var eligible:String? = nil
+    var offer:Bool? = nil
+    var absent:Bool {error=="未检测到应用或网页"}
+    var date: Date { Date(timeIntervalSince1970:checkedAt) }
+    var useful: Bool { error == nil && rows?.isEmpty == false }
+    func old(_ now: Date, _ source: Source) -> Bool { previousWindow == true || stale == true || now.timeIntervalSince(date) > source.interval + 75 }
+    static func failed(_ id: String,_ reason: String) -> Report {
+        Report(id:id,checkedAt:Date().timeIntervalSince1970,rows:nil,sub:nil,note:nil,error:reason,stale:nil)
+    }
+}
+private struct RewardItem:Decodable,Identifiable {
+    var id:String,name:String,kind:String,title:String,state:String,detail:String
+    var checkedAt:Double? = nil
+    var nextCheckAt:Double? = nil
+    var claimed:Bool? = nil
+    var claimable:Int? = nil
+}
+private struct RewardSnapshot:Decodable { let checkedAt:Double; let items:[RewardItem] }
+private let rewardDefaults:[RewardItem] = [
+    RewardItem(id:"workbuddyDaily",name:"WorkBuddy",kind:"daily",title:"每日积分",state:"unchecked",detail:"尚未检查"),
+    RewardItem(id:"minimaxDaily",name:"MiniMax Code",kind:"daily",title:"每日签到",state:"unchecked",detail:"尚未检查"),
+    RewardItem(id:"zcodeRewards",name:"ZCode",kind:"event",title:"奖励任务",state:"unchecked",detail:"尚未检查")
+]
+private func stamp(_ date: Date,_ format: String = "HH:mm") -> String {
+    let f=DateFormatter();f.locale=Locale(identifier:"zh_CN");f.timeZone = .autoupdatingCurrent;f.dateFormat=format;return f.string(from:date)
+}
+private enum Worker {
+    static let node: URL? = {
+        let home=FileManager.default.homeDirectoryForCurrentUser.path
+        return [home+"/.hermes/node/bin/node", home+"/.local/bin/node", "/opt/homebrew/bin/node", "/usr/local/bin/node"].first { FileManager.default.isExecutableFile(atPath:$0) }.map { URL(fileURLWithPath:$0) }
+    }()
+    static func rewardsJob(_ args:[String]) -> Process? {
+        guard let exe=node, let script=Bundle.main.url(forResource:"rewards",withExtension:"mjs") else { return nil }
+        let p=Process();p.executableURL=exe;p.arguments=[script.path]+args
+        p.currentDirectoryURL=FileManager.default.homeDirectoryForCurrentUser
+        var env=["HOME":FileManager.default.homeDirectoryForCurrentUser.path,"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","LANG":"en_US.UTF-8"]
+        for k in ["USER","LOGNAME","TMPDIR","__CF_USER_TEXT_ENCODING"] { env[k]=ProcessInfo.processInfo.environment[k] }
+        p.environment=env;p.standardError=FileHandle.nullDevice;p.standardInput=FileHandle.nullDevice;p.standardOutput=FileHandle.nullDevice;return p
+    }
+    static func job(_ ids: [String]) -> Process? {
+        guard let exe=node, let script=Bundle.main.url(forResource:"quota",withExtension:"mjs") else { return nil }
+        let p=Process();p.executableURL=exe;p.arguments=[script.path]+ids
+        p.currentDirectoryURL=FileManager.default.homeDirectoryForCurrentUser
+        var env=["HOME":FileManager.default.homeDirectoryForCurrentUser.path,"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","LANG":"en_US.UTF-8"]
+        for k in ["USER","LOGNAME","TMPDIR","__CF_USER_TEXT_ENCODING"] { env[k]=ProcessInfo.processInfo.environment[k] }
+        p.environment=env;p.standardError=FileHandle.nullDevice;p.standardInput=FileHandle.nullDevice;p.standardOutput=FileHandle.nullDevice;return p
+    }
+}
+@MainActor private final class Monitor: ObservableObject {
+    @Published var reports:[String:Report]=[:]
+    @Published var running=Set<String>()
+    @Published var scope:Scope = .all
+    @Published var now=Date()
+    @Published var expanded=false
+    @Published var notice=""
+    @Published var auto = !UserDefaults.standard.bool(forKey:"manualOnly")
+    @Published var web = !UserDefaults.standard.bool(forKey:"webOff")
+    @Published var login = SMAppService.mainApp.status == .enabled
+    @Published var googlePanel=true
+    @Published var googleAlerts=UserDefaults.standard.bool(forKey:"googleBenefitAlerts")
+    private var announced=Set<String>()
+    var audit=CommandLine.arguments.contains("--verify-grants")
+    @Published var rewards = rewardDefaults
+    @Published var rewardRunning = Set<String>()
+    @Published var rewardLoaded = false
+    @Published var rewardAuto:[String:Bool] = Dictionary(uniqueKeysWithValues: ["workbuddyDaily","minimaxDaily","zcodeRewards"].map { ($0, UserDefaults.standard.bool(forKey:"autoClaim."+$0)) })
+    private var rewardJob:Process?
+    private var rewardDue:[String:Double]=[:]
+    private var lastRewardAt=Date.distantPast
+    private var jobs:[UUID:Process]=[:]
+    private var lastAttempt:[String:Date]=[:]
+    private var owner:[String:UUID]=[:]
+    private var timer: Timer?
+    private var lastManual=Date.distantPast
+    private var tipTimer: Timer?
+    var enabled:[Source] { Source.list.filter { web || !$0.browser } }
+    var selected:[Source] { enabled.filter { $0.id != "googleBenefits" && (scope == .all || scope == .sources || $0.scope==scope) && (scope == .sources || reports[$0.id]?.absent != true) } }
+    var catalog:[Source] {
+        let priority=["geminiAPI","openaiAPI","grokWeb","grok","workbuddy","kimiWeb","kimi","minimax"]
+        return priority.compactMap { id in enabled.first(where:{$0.id==id}) } + enabled.filter { $0.id != "googleBenefits" && !priority.contains($0.id) }
+    }
+    var active:[Source] { selected.filter { reports[$0.id]?.useful == true } }
+    var pending:[Source] { selected.filter { reports[$0.id]?.useful != true } }
+    var refreshDisabled: Bool { !running.isEmpty || now.timeIntervalSince(lastManual) < 12 }
+    var latest: Date? { selected.compactMap { reports[$0.id]?.date }.max() }
+    var latestReward: Date? { rewards.compactMap { $0.checkedAt }.max().map { Date(timeIntervalSince1970:$0) } }
+    func begin(){
+        refresh(force:true,align:audit)
+        timer=Timer.scheduledTimer(withTimeInterval:15,repeats:true){ [weak self] _ in Task { @MainActor in self?.tick() } };timer?.tolerance=2
+        if !audit && (rewardAuto.values.contains(true) || googleAlerts) {requestNotifications()}
+        autoRewardsIfDue()
+    }
+    func tick(){now=Date();if auto {refresh()};autoRewardsIfDue()}
+    func stop(){timer?.invalidate();for p in jobs.values where p.isRunning {p.terminate()};if let p=rewardJob,p.isRunning {p.terminate()}}
+    func toast(_ text:String){notice=text;tipTimer?.invalidate();tipTimer=Timer.scheduledTimer(withTimeInterval:4,repeats:false){ [weak self] _ in Task { @MainActor in self?.notice="" } }}
+    func toggleLogin(){
+        do { if SMAppService.mainApp.status == .enabled {try SMAppService.mainApp.unregister()}else{try SMAppService.mainApp.register()} }
+        catch { toast("请在系统设置的登录项中检查权限") }
+        login=SMAppService.mainApp.status == .enabled
+        if SMAppService.mainApp.status == .requiresApproval { toast("请在系统设置中允许登录项");SMAppService.openSystemSettingsLoginItems() }
+    }
+    func toggleAuto(){auto.toggle();UserDefaults.standard.set(!auto,forKey:"manualOnly");tick()}
+    func toggleWeb(){
+        web.toggle();UserDefaults.standard.set(!web,forKey:"webOff")
+        if web {refresh(force:true,onlyWeb:true)} else {for s in Source.list where s.browser {reports.removeValue(forKey:s.id)}}
+    }
+    func manual(){ guard !refreshDisabled else{return};lastManual=Date();refresh(force:true,align:true) }
+    func refresh(force:Bool=false,onlyWeb:Bool=false,opening:Bool=false,one:String?=nil,align:Bool=false){
+        now=Date()
+        let ids=enabled.filter { s in
+            if let filter=one,filter != s.id && !(filter=="googlePair" && ["googleBenefits","geminiAPI"].contains(s.id)) {return false}
+            if running.contains(s.id) || (onlyWeb && !s.browser) {return false}
+            guard !force,let old=reports[s.id] else {return true}
+            if old.previousWindow==true, let tried=lastAttempt[s.id],now.timeIntervalSince(tried)<(opening ? 90 : s.interval){return false}
+            let age=now.timeIntervalSince(old.date)
+            if age<0 {return true}
+            if s.grant || s.id=="chatgpt" || s.id=="googleBenefits" {
+                if old.error != nil || old.stale == true {return age >= (opening ? 45 : s.interval)}
+            }
+            if old.absent {return age >= (opening ? 30 : 300)}
+            // Retry a failed Grok probe after sign-in. Only stat the CLI file; never read its contents.
+            if (s.id=="grok" || s.id=="grokWeb"), let failure=old.error, !failure.contains("受限") {
+                if s.id=="grok", let attrs=try? FileManager.default.attributesOfItem(atPath:FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".grok/auth.json").path),
+                   let modified=attrs[.modificationDate] as? Date, modified > old.date {return true}
+                return age >= (opening ? 12 : 300)
+            }
+            if old.error?.contains("未授权")==true {return age>=1800}
+            let needsLogin=old.error?.contains("登录")==true || old.error?.contains("过期")==true
+            if needsLogin { return age >= 1800 }
+            if old.rows?.contains(where:{$0.expired(now)})==true && age>60 {return true}
+            return age >= (opening && (!s.browser || s.id=="grokWeb") && old.useful ? 90 : s.interval)
+        }.map(\.id)
+        if ids.isEmpty{return}
+        guard let p=Worker.job(["--menu"] + (align || one != nil ? ["--align"] : []) + ids) else {for id in ids {reports[id] = .failed(id,"未找到 Node 或数据组件")};return}
+        let jobID=UUID(), pipe=Pipe();p.standardOutput=pipe
+        do {try p.run()} catch {for id in ids {reports[id] = .failed(id,"无法启动查询")};return}
+        running.formUnion(ids);jobs[jobID]=p;for id in ids {owner[id]=jobID}
+        DispatchQueue.global(qos:.utility).asyncAfter(deadline:.now()+62){ if p.isRunning {p.terminate()} }
+        DispatchQueue.global(qos:.utility).async { [weak self] in
+            let read=pipe.fileHandleForReading
+            var buffer=Data()
+            while true {
+                let data=read.availableData;if data.isEmpty {break};buffer.append(data)
+                if buffer.count>262144 {p.terminate();break}
+                while let newline=buffer.firstIndex(of:10){
+                    let line=Data(buffer[..<newline]);buffer.removeSubrange(...newline)
+                    if let item=try? JSONDecoder().decode(Report.self,from:line),ids.contains(item.id){
+                        DispatchQueue.main.async { [weak self] in self?.accept(item,jobID) }
+                    }
+                }
+            }
+            p.waitUntilExit();DispatchQueue.main.async { [weak self] in self?.finish(jobID,ids) }
+        }
+    }
+    private func accept(_ report:Report,_ job:UUID){
+        guard jobs[job] != nil, owner[report.id]==job else{return}
+        owner.removeValue(forKey:report.id)
+        if enabled.contains(where:{$0.id==report.id}) {
+            lastAttempt[report.id]=Date()
+            if report.error?.contains("Chrome 窗口不同")==true, var previous=reports[report.id],previous.useful,
+               previous.sessionScope != nil,previous.sessionScope==report.sessionScope,Date().timeIntervalSince(previous.date)<7200 {
+                previous.previousWindow=true;reports[report.id]=previous
+            } else {reports[report.id]=report}
+            if googleAlerts && !audit && (report.id=="googleBenefits" || report.id=="geminiAPI") && report.error==nil && report.stale != true {
+                var offers=(report.rows ?? []).filter{$0.offer==true}.map(\.label)
+                if report.offer==true {offers.append("AI Studio 月赠")}
+                for title in offers where announced.insert(title).inserted {notify("Google · "+title,"发现领取入口，请在「领取 → Google 权益」确认资格。")}
+            }
+        }
+        now=Date();running.remove(report.id)
+    }
+    private func finish(_ job:UUID,_ ids:[String]){
+        jobs.removeValue(forKey:job)
+        for id in ids where owner[id] == job {owner.removeValue(forKey:id);running.remove(id);if enabled.contains(where:{$0.id==id}){reports[id] = .failed(id,"本次读取失败")}}
+        now=Date()
+    }
+    private func requestNotifications(){UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound]){_,_ in}}
+    private func notify(_ title:String,_ body:String){
+        let c=UNMutableNotificationContent();c.title=title;c.body=body
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier:UUID().uuidString,content:c,trigger:nil))
+    }
+    func rewardAutoOn(_ id:String)->Bool { rewardAuto[id]==true }
+    func setRewardAuto(_ id:String,_ on:Bool){
+        var next=rewardAuto;next[id]=on;rewardAuto=next
+        UserDefaults.standard.set(on,forKey:"autoClaim."+id)
+        if on {requestNotifications();rewardDue[id]=0;checkRewards(auto:true,ids:[id])}
+    }
+    private func replaceReward(_ item:RewardItem){
+        let old=rewards.first(where:{$0.id==item.id})
+        if let i=rewards.firstIndex(where:{$0.id==item.id}){rewards[i]=item}else{rewards.append(item)}
+        if let due=item.nextCheckAt {rewardDue[item.id]=due}
+        if old?.checkedAt != nil, old?.state != item.state, item.state=="claimable" || item.claimed==true {
+            notify(item.claimed==true ? "已领取 "+item.name : item.name+" 有新奖励",item.detail)
+        }
+    }
+    func ensureRewards(force:Bool=false){
+        guard !audit,rewardJob==nil else{return}
+        if rewardLoaded && !force && now.timeIntervalSince(lastRewardAt)<300{return}
+        checkRewards(auto:false,ids:rewardDefaults.map(\.id))
+    }
+    func claimReward(_ id:String){checkRewards(auto:false,ids:[id],claim:id)}
+    func refreshRewards(_ id:String){checkRewards(auto:false,ids:[id])}
+    private func checkRewards(auto:Bool,ids:[String],claim:String?=nil){
+        guard rewardJob==nil else{return}
+        let target=ids.filter { id in rewardDefaults.contains { $0.id == id } }
+        guard !target.isEmpty else{return}
+        var args:[String]
+        if let claim {args=["claim",claim]}
+        else {
+            args=[auto ? "auto" : "status"]
+            if auto {args.append("--allow="+target.filter{rewardAutoOn($0)}.joined(separator:","))}
+            args+=target
+        }
+        guard let p=Worker.rewardsJob(args) else {
+            for id in target { if let old=rewards.first(where:{$0.id==id}){var v=old;v.state="error";v.detail="未找到领取组件";v.checkedAt=now.timeIntervalSince1970;replaceReward(v)} }
+            rewardLoaded=true;return
+        }
+        let pipe=Pipe();p.standardOutput=pipe
+        do{try p.run()}catch{
+            for id in target {if let old=rewards.first(where:{$0.id==id}){var v=old;v.state="error";v.detail="无法启动领取检查";v.checkedAt=now.timeIntervalSince1970;replaceReward(v)}}
+            rewardLoaded=true;return
+        }
+        rewardJob=p;rewardRunning.formUnion(target)
+        DispatchQueue.global(qos:.utility).asyncAfter(deadline:.now()+92){ if p.isRunning {p.terminate()} }
+        DispatchQueue.global(qos:.utility).async { [weak self] in
+            let data=pipe.fileHandleForReading.readDataToEndOfFile();p.waitUntilExit()
+            let snap=try? JSONDecoder().decode(RewardSnapshot.self,from:data)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else{return}
+                if let snap {
+                    for item in snap.items {self.replaceReward(item)}
+                    self.lastRewardAt=Date()
+                } else {
+                    for id in target {if let old=self.rewards.first(where:{$0.id==id}){var v=old;v.state="error";v.detail="领取检查超时，请重试";v.checkedAt=Date().timeIntervalSince1970;v.nextCheckAt=Date().timeIntervalSince1970+3600;self.replaceReward(v)}}
+                }
+                self.rewardRunning.subtract(target);self.rewardJob=nil;self.rewardLoaded=true;self.now=Date()
+            }
+        }
+    }
+    private func autoRewardsIfDue(){
+        guard !audit,auto,rewardJob==nil else{return}
+        let due=rewards.filter{rewardAutoOn($0.id) && (rewardDue[$0.id] ?? 0) <= now.timeIntervalSince1970 && !rewardRunning.contains($0.id)}.map(\.id)
+        if !due.isEmpty {checkRewards(auto:true,ids:due)}
+    }
+    func openRewardClient(_ id:String){
+        let paths=["workbuddyDaily":"/Applications/WorkBuddy AI.app","minimaxDaily":"/Applications/MiniMax Code.app","zcodeRewards":"/Applications/ZCode.app"]
+        if let path=paths[id] {NSWorkspace.shared.openApplication(at:URL(fileURLWithPath:path),configuration:NSWorkspace.OpenConfiguration()){_,_ in}}
+    }
+    func checkGoogle(){
+        guard web else{return}
+        refresh(force:true,one:"googlePair")
+    }
+    func setGoogleAlerts(_ value:Bool){
+        googleAlerts=value;UserDefaults.standard.set(value,forKey:"googleBenefitAlerts")
+        if value {requestNotifications();checkGoogle()}
+    }
+    func portal(_ key:String){
+        let path=key=="play" ? (reports["googleBenefits"]?.playPath ?? "") : ""
+        guard let p=Worker.job(["open",key,path]) else {toast("未找到网页读取组件");return}
+        p.terminationHandler={ [weak self] proc in
+            if proc.terminationStatus != 0 {DispatchQueue.main.async {self?.toast("请检查 Chrome 9222 连接")}}
+        }
+        do {try p.run()}catch{toast("无法打开官网")}
+    }
+    func open(_ s:Source){
+        if let text=s.url, let u=URL(string:text){
+            if s.browser, let p=Worker.job(["open",s.id]){
+                p.terminationHandler={proc in if proc.terminationStatus != 0 {DispatchQueue.main.async{if s.grant || s.id=="chatgpt" || s.id=="gemini" {self.toast("请检查对应的 Chrome 账单窗口")}else{NSWorkspace.shared.open(u)}}}}
+                do {try p.run();return} catch {}
+            }
+            NSWorkspace.shared.open(u)
+        } else if let c=s.command {
+            NSPasteboard.general.clearContents();NSPasteboard.general.setString(c,forType:.string);toast("已复制："+c)
+        }
+    }
+}
+private struct Ink {
+    let dark:Bool
+    var primary: Color {dark ? Color(red:0.92,green:0.97,blue:0.96) : Color(red:0.078,green:0.188,blue:0.173)}
+    var muted: Color {dark ? Color(red:0.71,green:0.79,blue:0.77) : Color(red:0.26,green:0.37,blue:0.36)}
+    var teal: Color {dark ? Color(red:0.435,green:0.761,blue:0.69) : Color(red:0.063,green:0.475,blue:0.42)}
+    var heading: Color {dark ? primary : Color(red:0.043,green:0.31,blue:0.29)}
+    var surface: Color {dark ? Color(red:0.105,green:0.14,blue:0.14) : Color(red:0.976,green:0.986,blue:0.985)}
+    var rule: Color {dark ? Color.white.opacity(0.14) : Color(red:0.81,green:0.88,blue:0.86)}
+    var warning: Color {dark ? Color(red:0.96,green:0.76,blue:0.36) : Color(red:0.54,green:0.32,blue:0.03)}
+}
+private struct QuotaLine:View {
+    let row:Metric, now:Date, old:Bool, ink:Ink
+    var body:some View {
+        let expired=row.expired(now)
+        let bad=(row.percent ?? 100) <= 15 || row.negative == true
+        let color=old || expired ? ink.muted : bad ? ink.warning : ink.primary
+        let reset=row.resetLabel(now)
+        HStack(spacing:8){
+            Text(row.label).font(.system(size:12.5)).lineLimit(1).minimumScaleFactor(0.85).frame(width:126,alignment:.leading).help(row.label)
+            if let n=row.percent {
+                GeometryReader { g in
+                    ZStack(alignment:.leading){
+                        Capsule().fill(ink.rule)
+                        if !expired && n>0 { Capsule().fill(old ? ink.muted : bad ? Color(red:0.85,green:0.627,blue:0.169) : ink.teal).frame(width:max(1,g.size.width*min(100,n)/100)) }
+                    }
+                }.frame(height:6)
+            } else {Spacer()}
+            Text(expired ? "—" : row.display).font(.system(size:14,weight:.semibold)).monospacedDigit().foregroundStyle(color).frame(minWidth:44,alignment:.trailing)
+            if !reset.isEmpty { Text(reset).font(.system(size:11.5)).monospacedDigit().foregroundStyle(ink.muted).frame(width:108,alignment:.trailing).lineLimit(1).minimumScaleFactor(0.8).help(reset) }
+        }.frame(minHeight:20).accessibilityElement(children:.ignore).accessibilityLabel("\(row.label)，\(expired ? "待确认" : "剩余"+row.display)，\(reset)")
+    }
+}
+private struct Panel: View {
+    @ObservedObject var data:Monitor
+    @Environment(\.colorScheme) private var scheme
+    let panelHeight:CGFloat
+    private var ink:Ink { Ink(dark:scheme == .dark) }
+    private var visibleHeight:CGFloat {
+        switch data.scope {
+        case .all: return min(panelHeight,594)
+        case .web: return min(panelHeight,data.web ? 560 : 260)
+        case .rewards: return min(panelHeight,586)
+        case .sources: return min(panelHeight,570)
+        case .agent: return min(panelHeight,548)
+        case .api:
+            let more = data.active.filter{$0.grant}.reduce(0){ $0 + max(0,(data.reports[$1.id]?.rows?.count ?? 1)-1) }
+            let base:CGFloat = data.web ? (data.active.filter{$0.grant}.count==2 ? 550 : 505) : 268
+            return min(panelHeight,base+CGFloat(more)*84)
+        }
+    }
+    private var line:some View { Rectangle().fill(ink.rule).frame(height:1) }
+    private var googleBusy:Bool {data.running.contains("googleBenefits") || data.running.contains("geminiAPI")}
+    private func benefitLine(_ name:String,_ detail:String,_ action:String,_ key:String,_ highlighted:Bool=false)->some View {
+        HStack(spacing:8){
+            VStack(alignment:.leading,spacing:3){
+                Text(name).font(.system(size:13.5,weight:.semibold)).foregroundStyle(ink.heading)
+                Text(detail).font(.system(size:12)).foregroundStyle(highlighted ? ink.warning : ink.muted).fixedSize(horizontal:false,vertical:true)
+            }
+            Spacer(minLength:3)
+            Button(action+" ↗"){data.portal(key)}.font(.system(size:11.5,weight:.medium)).controlSize(.small).fixedSize().help("打开官方页面，不自动提交").accessibilityLabel(name+" · "+action)
+        }.padding(.vertical,7)
+    }
+    private var googleView:some View {
+        let r=data.reports["googleBenefits"],studio=data.reports["geminiAPI"]
+        return VStack(spacing:0){
+            if data.web {
+                HStack(spacing:6){
+                    Text(r?.sub ?? "Google 权益").font(.system(size:13,weight:.semibold)).foregroundStyle(ink.heading)
+                    Spacer(minLength:0)
+                    Toggle("提醒",isOn:Binding(get:{data.googleAlerts},set:{data.setGoogleAlerts($0)})).toggleStyle(.switch).controlSize(.mini).font(.system(size:11)).help("发现明确的领取入口时提醒，不自动兑换")
+                    Button(googleBusy ? "检查中…" : "重新核对"){data.checkGoogle()}.controlSize(.small).disabled(googleBusy)
+                }.padding(.vertical,8)
+                Text("仅打开官方领取页，资格和条款由你确认。金额不叠加。")
+                    .font(.system(size:11.5)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.bottom,7)
+                line
+                benefitLine("AI Studio · 共享抵扣",geminiAPIDetail(),studio?.offer==true ? "去领取" : "核对","studio",studio?.offer==true)
+                line
+                if r?.previousWindow==true {Text("上次核对 · 请点「重新核对」更新当前窗口").font(.caption).foregroundStyle(ink.warning).padding(5)}
+                if let rows=r?.rows,!rows.isEmpty {
+                    ForEach(rows.indices,id:\.self){ i in
+                        let m=rows[i]
+                        benefitLine(m.label,m.value ?? "待核实",m.action ?? "查看",m.target ?? "perks",m.offer==true);line
+                    }
+                    if let note=r?.note,!note.isEmpty {Text(note).font(.caption).foregroundStyle(ink.warning).padding(6)}
+                }else{
+                    benefitLine("Google One",r?.error ?? "正在核对会员权益…","官网","perks");line
+                    benefitLine("开发者计划","查看每月赠金、领取条件和结算账号","官网","dev")
+                }
+            }else{
+                Text("网页读取已关闭").padding(.top,20);Button("开启网页读取"){data.toggleWeb()}.padding(10)
+            }
+        }
+    }
+    private var rewardsView: some View {
+        VStack(spacing:0){
+            HStack{
+                Text("自动领取与监控").font(.system(size:12,weight:.semibold))
+                Spacer()
+                Button("检查更新"){data.ensureRewards(force:true)}.controlSize(.small).disabled(!data.rewardRunning.isEmpty)
+            }.foregroundStyle(ink.muted).padding(.vertical,9)
+            line
+            ForEach(data.rewards){item in rewardRow(item);line}
+            Text("只用已登录官方客户端，不读凭据、不代登录；遇验证或异常即停。")
+                .font(.system(size:11.5)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,8)
+            Text("账单与重置券").font(.system(size:12,weight:.semibold)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.top,3).padding(.bottom,6)
+            line
+            monitorRow("OpenAI API",detail:openAIDetail(),warn:data.reports["openaiAPI"]?.rows?.allSatisfy{$0.unavailable==true} == true)
+            line
+            monitorRow("Gemini API",detail:geminiAPIDetail())
+            line
+            monitorRow("Codex 重置券",detail:codexCouponDetail())
+            Text("Google 月赠及其他权益请在「Google 权益」核对。")
+                .font(.system(size:11.5)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,8)
+        }
+    }
+    private func rewardRow(_ item:RewardItem)->some View {
+        let running=data.rewardRunning.contains(item.id)
+        let claimable=item.state=="claimable"
+        return VStack(alignment:.leading,spacing:5){
+            HStack(spacing:5){
+                Text(item.name).font(.system(size:13.5,weight:.semibold)).fixedSize()
+                Text(item.kind=="daily" ? "每日" : "活动").font(.system(size:10.5)).foregroundStyle(ink.muted).fixedSize()
+                Text(item.title).font(.system(size:11.5)).foregroundStyle(ink.muted).lineLimit(1)
+                Spacer(minLength:2)
+                Text(item.kind=="daily" ? "自动" : "监控").font(.system(size:11)).foregroundStyle(ink.muted)
+                Toggle("",isOn:Binding(get:{data.rewardAutoOn(item.id)},set:{data.setRewardAuto(item.id,$0)})).labelsHidden().toggleStyle(.switch).controlSize(.mini)
+                    .help(item.kind=="daily" ? "每天检查；可领取时自动点击官方签到按钮" : "定时检查奖励中心；出现纯赠送可领取按钮时自动领取，其余只提示")
+                    .accessibilityLabel((item.kind=="daily" ? "自动领取 " : "自动监控 ")+item.name)
+                if running {ProgressView().controlSize(.small).frame(width:20,height:22)}
+                else {Button{data.refreshRewards(item.id)}label:{Image(systemName:"arrow.clockwise").font(.system(size:12)).frame(width:20,height:22).contentShape(Rectangle())}.buttonStyle(.plain).foregroundStyle(ink.teal).help("检查 "+item.name)}
+            }
+            HStack(alignment:.center,spacing:8){
+                VStack(alignment:.leading,spacing:3){
+                    Text(running && item.state=="unchecked" ? "正在检查…" : item.detail).font(.system(size:12)).foregroundStyle(claimable ? ink.warning : ink.muted).fixedSize(horizontal:false,vertical:true).lineLimit(3)
+                    if let t=item.checkedAt {Text("检查于 "+stamp(Date(timeIntervalSince1970:t))).font(.system(size:11)).foregroundStyle(ink.muted)}
+                }
+                Spacer(minLength:2)
+                if claimable {Button("领取"){data.claimReward(item.id)}.controlSize(.small).buttonStyle(.borderedProminent).disabled(running)}
+                else if item.state=="needs_login" || item.state=="busy" {Button("打开客户端"){data.openRewardClient(item.id)}.controlSize(.small)}
+            }
+        }.padding(.vertical,8)
+    }
+    private func monitorRow(_ title:String,detail:String,warn:Bool=false)->some View {
+        HStack(alignment:.top,spacing:8){
+            Image(systemName:"eye").font(.system(size:12)).foregroundStyle(ink.muted).padding(.top,2)
+            VStack(alignment:.leading,spacing:3){
+                Text(title).font(.system(size:13,weight:.semibold))
+                Text(detail).font(.system(size:12)).foregroundStyle(warn ? ink.warning : ink.muted).fixedSize(horizontal:false,vertical:true).lineLimit(3)
+            }
+            Spacer(minLength:2)
+            Text("仅监控").font(.system(size:11)).foregroundStyle(ink.muted).fixedSize()
+        }.padding(.vertical,7)
+    }
+    private func openAIDetail()->String {
+        guard let r=data.reports["openaiAPI"], r.useful else {return "等待账单；只监控，不自动激活或绑定组织"}
+        return [r.previousWindow==true ? "上次核对" : nil,r.net.map{"净余额 "+$0},r.rows?.first.map{$0.label+" · "+$0.display},r.note].compactMap{$0}.filter{!$0.isEmpty}.joined(separator:" · ")
+    }
+    private func geminiAPIDetail()->String {
+        guard let r=data.reports["geminiAPI"] else {return "等待读取 AI Studio"}
+        if r.previousWindow==true {return "上次核对 · "+stamp(r.date)+" · 请重新核对"}
+        if r.eligible==nil && r.offer != true {return r.error ?? "金额和领取状态待核实"}
+        let balance=r.eligible.map{"可抵扣 "+$0} ?? "可抵扣金额待核实"
+        return balance+(r.offer==true ? " · 有月赠领取入口" : " · 未检测到领取按钮")
+    }
+    private func codexCouponDetail()->String {
+        guard let r=data.reports["codex"],r.useful else {return "等待读取；不自动使用"}
+        if let row=r.rows?.first(where:{$0.label.contains("重置券")}) {return row.display+" · "+row.resetLabel(data.now)+"（不自动使用）"}
+        return "当前未发现重置券"
+    }
+    var body:some View {
+        VStack(spacing:0){
+            VStack(spacing:10){
+                HStack(spacing:10){
+                    Text("AI 剩余额度").font(.system(size:20,weight:.semibold)).foregroundStyle(ink.heading)
+                    Spacer()
+                    if !data.running.isEmpty { ProgressView().controlSize(.small).accessibilityLabel("正在刷新") }
+                    Button(action:{data.manual()}){Image(systemName:"arrow.clockwise").frame(width:26,height:26).contentShape(Rectangle())}.buttonStyle(.plain).disabled(data.refreshDisabled).keyboardShortcut("r").help("刷新全部额度 ⌘R · 多个 Chrome 资料时短暂切到对应账单窗口").accessibilityLabel("刷新全部额度")
+                    Menu {
+                        Button(data.auto ? "✓  自动刷新" : "自动刷新"){data.toggleAuto()}
+                        Button(data.web ? "✓  读取 Chrome 网页额度" : "读取 Chrome 网页额度"){data.toggleWeb()}.disabled(!data.running.isEmpty)
+                        Button(data.login ? "✓  登录时启动" : "登录时启动"){data.toggleLogin()}
+                        Divider()
+                        Button("退出 AI 额度"){NSApp.terminate(nil)}.keyboardShortcut("q")
+                    } label: {Image(systemName:"gearshape").frame(width:22,height:26)}.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("设置与退出").accessibilityLabel("设置与退出")
+                }
+                Picker("类别",selection:$data.scope){ForEach(Scope.allCases){s in Text(s.rawValue).tag(s)}}.labelsHidden().pickerStyle(.segmented).tint(Color(red:0.063,green:0.475,blue:0.42)).controlSize(.regular).onChange(of:data.scope){_,_ in data.expanded=false;if data.scope == .rewards && !data.googlePanel {data.ensureRewards()}}
+            }.padding(.top,14).padding(.horizontal,18).padding(.bottom,12)
+            line
+            ScrollViewReader { reader in
+                ScrollView(.vertical){
+                    VStack(spacing:0){
+                        Color.clear.frame(height:1).id("top")
+                        if data.scope == .rewards {
+                            Picker("领取方式",selection:$data.googlePanel){Text("Google 权益").tag(true);Text("签到与活动").tag(false)}
+                                .labelsHidden().pickerStyle(.segmented).controlSize(.small).padding(.top,10)
+                                .onChange(of:data.googlePanel){_,google in if !google {data.ensureRewards()}}
+                            if data.googlePanel {googleView} else {rewardsView}
+                        } else if data.scope == .sources {
+                            HStack {
+                                Text(data.web ? "网页读取自 Chrome 9222" : "网页读取已关闭").font(.system(size:12,weight:.medium))
+                                Spacer()
+                                Text("读到额度 \(data.active.count) 项").font(.system(size:12)).monospacedDigit()
+                            }.padding(.vertical,11).foregroundStyle(ink.muted)
+                            line
+                            ForEach(data.catalog){s in connection(s);line}
+                            Text("识别到客户端只代表本机装有该应用。请在这里打开的网页中登录，再点该行的刷新。不同入口不合计。")
+                                .font(.system(size:12)).foregroundStyle(ink.muted).padding(.vertical,12)
+                        } else {
+                        if data.scope == .api {
+                            if data.web {
+                                HStack{
+                                    Text("API 赠金与抵扣").font(.system(size:12,weight:.semibold))
+                                    Spacer();Text("剩余 / 获赠").font(.system(size:11.5))
+                                }.foregroundStyle(ink.muted).padding(.top,11)
+                                ForEach(data.selected.filter{$0.grant}){s in
+                                    if let r=data.reports[s.id],r.useful {section(s,r)} else {connection(s)}
+                                    if s.id=="geminiAPI" {
+                                        HStack(spacing:5){
+                                            Text(data.reports[s.id]?.eligible.map{"AI Studio 可抵扣 "+$0+" · 不叠加"} ?? "AI Studio 抵扣额未核实").font(.system(size:11.5)).foregroundStyle(ink.muted)
+                                            Spacer(minLength:2)
+                                            Button("查权益"){data.googlePanel=true;data.scope = .rewards}.controlSize(.small)
+                                        }.padding(.bottom,8)
+                                    } else if s.id=="openaiAPI" {
+                                        if let r=data.reports[s.id],!r.useful {netBalance(r).padding(.bottom,6)}
+                                        HStack{Text(data.reports[s.id]?.allowance.map{"订阅已关联 · 每月 "+$0} ?? "订阅月赠待核对").font(.system(size:11.5)).foregroundStyle(ink.muted);Spacer();Button("查订阅 ↗"){data.portal("openaiPlan")}.controlSize(.small)}.padding(.bottom,8)
+                                    }
+                                    line
+                                }
+                            } else {
+                                HStack{Text("读取订阅赠金需要 Chrome").font(.system(size:12));Spacer();Button("开启网页读取"){data.toggleWeb()}.controlSize(.small)}.padding(.vertical,12);line
+                            }
+                            Text("账户余额").font(.system(size:12,weight:.semibold)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.top,12)
+                            ForEach(data.selected.filter{!$0.grant}){s in
+                                if let r=data.reports[s.id],r.useful {section(s,r)} else {connection(s)}
+                                line
+                            }
+                            if data.web {Text("Google 赠金由多项云服务共用。订阅面额不是可用余额。")
+                                .font(.system(size:11.5)).foregroundStyle(ink.muted).fixedSize(horizontal:false,vertical:true).frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,11)}
+                        } else {
+                        ForEach(data.active){s in
+                            if let r=data.reports[s.id]{section(s,r);line}
+                        }
+                        if data.scope == .web && !data.web {
+                            VStack(spacing:12){Text("网页读取已关闭").font(.headline);Button("开启 Chrome 网页读取"){data.toggleWeb()}}.padding(.top,40)
+                        } else if !data.pending.isEmpty {
+                            let show=data.expanded || data.scope != .all || data.active.isEmpty
+                            if data.scope == .all && !data.active.isEmpty {
+                                Button {data.expanded.toggle();if data.expanded {DispatchQueue.main.async{reader.scrollTo("pending",anchor:.top)}}} label:{
+                                    HStack(spacing:8){Image(systemName:show ? "chevron.down" : "chevron.right").font(.system(size:11,weight:.semibold));Text("其他来源 (\(data.pending.count))").font(.system(size:13,weight:.medium));Spacer();Text(show ? "收起" : "查看连接状态").font(.system(size:12))}.contentShape(Rectangle()).frame(height:40)
+                                }.buttonStyle(.plain).foregroundStyle(ink.muted).id("pending")
+                            }
+                            if show { ForEach(data.pending){s in problem(s);line} }
+                        }
+                        if data.scope == .web && data.web {Text("仅显示网页提供的用量或限额提示。没有提示不代表仍有生成次数。").font(.system(size:12)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,12)}
+                        }
+                        }
+                    }.padding(.horizontal,18)
+                }.onChange(of:data.scope){_,_ in reader.scrollTo("top",anchor:.top)}
+            }
+            line
+            HStack(spacing:6){
+                if !data.notice.isEmpty {Text(data.notice).lineLimit(1).minimumScaleFactor(0.8);Spacer()}
+                else if data.scope == .rewards && data.googlePanel {
+                    Text(googleBusy ? "正在核对权益…" : (data.reports["googleBenefits"].map{"权益检查于 "+stamp($0.date,"HH:mm:ss")} ?? "未读取"));Spacer()
+                    Text(data.web && data.auto ? "权益每小时 · 账单 15 分钟" : "未自动检查")
+                } else if data.scope == .rewards {
+                    Text(!data.rewardRunning.isEmpty ? "正在检查活动…" : (data.latestReward.map {"活动检查于 "+stamp($0,"HH:mm:ss")} ?? "暂无数据")).monospacedDigit();Spacer()
+                    Text(data.web ? "每 5 分钟 · 网页 15 分钟" : "每 5 分钟").help("自动开关开启后按各自的下次检查时间运行")
+                } else {
+                    Text(data.running.isEmpty ? (data.latest.map {"检查于 "+stamp($0,"HH:mm:ss")} ?? "暂无数据") : "正在刷新…").monospacedDigit();Spacer()
+                    Text(!data.auto ? "手动刷新" : data.web ? "每 5 分钟 · 网页 15 分钟" : "每 5 分钟").help("打开菜单时按需更新；未登录的来源降低检查频率")
+                }
+            }.font(.system(size:11.5)).foregroundStyle(ink.muted).padding(.horizontal,18).frame(height:36)
+        }.frame(width:410,height:visibleHeight).foregroundStyle(ink.primary).background(ink.surface).tint(ink.teal)
+    }
+    private func section(_ s:Source,_ r:Report)->some View {
+        let old=r.old(data.now,s)
+        return VStack(alignment:.leading,spacing:5){
+            HStack(spacing:6){
+                Text(s.name).font(.system(size:15,weight:.semibold)).foregroundStyle(ink.heading).fixedSize()
+                Text(s.scope.rawValue).foregroundStyle(ink.muted).font(.system(size:11.5,weight:.medium)).fixedSize()
+                Spacer(minLength:2)
+                if old { Text(r.previousWindow==true ? "上次核对" : s.grant && r.stale==true ? "账单快照" : "旧数据").font(.system(size:11.5)).foregroundStyle(ink.warning) }
+                else if let sub=r.sub,!sub.isEmpty {Text(sub).font(.system(size:11.5)).foregroundStyle(ink.muted).lineLimit(1).truncationMode(.middle).help(sub)}
+                Text(stamp(r.date)).monospacedDigit().font(.system(size:11)).foregroundStyle(ink.muted).fixedSize()
+                if s.grant && data.scope == .api {
+                    Button {data.refresh(force:true,one:s.id)} label:{Image(systemName:"arrow.clockwise").font(.system(size:12)).frame(width:20,height:20).contentShape(Rectangle())}.buttonStyle(.plain).disabled(data.running.contains(s.id)).foregroundStyle(ink.teal).help("刷新月赠金")
+                }
+                if s.url != nil { Button{data.open(s)}label:{Image(systemName:"arrow.up.right").font(.system(size:11,weight:.medium)).frame(width:18,height:20).contentShape(Rectangle())}.buttonStyle(.plain).foregroundStyle(ink.teal).help("打开 \(s.name) 网页").accessibilityLabel("打开 \(s.name) 网页") }
+            }.frame(minHeight:20).help(s.origin+" · 读取于 "+stamp(r.date,"MM/dd HH:mm:ss"))
+            if s.id=="openaiAPI" {netBalance(r)}
+            if r.previousWindow==true {Text("切换了 Chrome 窗口，点刷新重新核对").font(.system(size:11.5)).foregroundStyle(ink.warning)}
+            if let rows=r.rows {
+                if s.grant {
+                    ForEach(rows.indices,id:\.self){i in
+                        if rows[i].unavailable==true {
+                            HStack {Text(rows[i].label);Text("已停用").font(.system(size:11)).foregroundStyle(ink.muted);Spacer();Text(rows[i].display).monospacedDigit()}.font(.system(size:12.5)).foregroundStyle(ink.muted)
+                        } else {grantLine(rows[i],old:old)}
+                    }
+                } else if s.id=="deepseek" {
+                    HStack(spacing:22){ForEach(rows.indices,id:\.self){i in
+                        HStack(alignment:.firstTextBaseline,spacing:6){Text(rows[i].label).foregroundStyle(ink.muted).font(.system(size:12));Text(rows[i].display).font(.system(size:16,weight:.semibold)).monospacedDigit().foregroundStyle(rows[i].negative==true ? ink.warning : ink.primary)}
+                    }}
+                } else {ForEach(rows.indices,id:\.self){i in QuotaLine(row:rows[i],now:data.now,old:old,ink:ink)}}
+            }
+            if let parts=r.parts, !parts.isEmpty {usageParts(parts)}
+            if s.id=="chatgpt", data.scope == .all, data.reports["codex"]?.useful == true {
+                Text("仅同账号与 Codex 共享；不同账号请分开看。")
+                    .font(.system(size:11.5)).foregroundStyle(ink.muted)
+            }
+            if s.id=="grok", data.scope == .all, r.rows?.first?.label=="每周共享额度", data.reports["grokWeb"]?.useful == true {
+                Text("同一账号的网页和 CLI 共用周额度，不相加。")
+                    .font(.system(size:11.5)).foregroundStyle(ink.muted)
+            }
+            if let note=r.note,!note.isEmpty {Text(note).font(.system(size:12)).foregroundStyle(ink.warning)}
+        }.padding(.vertical,11)
+    }
+    private func netBalance(_ r:Report)->some View {
+        HStack(spacing:8){
+            Text("API 净余额").font(.system(size:12.5,weight:.medium))
+            Spacer()
+            Text(r.net ?? "待核实").monospacedDigit().font(.system(size:r.net==nil ? 12.5 : 17,weight:.semibold))
+                .foregroundStyle(r.previousWindow==true || r.net==nil ? ink.muted : r.net?.hasPrefix("-")==true ? ink.warning : ink.teal)
+            Button{data.portal("overview")}label:{Image(systemName:"arrow.up.right").frame(width:18,height:18)}.buttonStyle(.plain).foregroundStyle(ink.teal).help("查看 Billing Overview · 不含礼品卡钱包")
+        }
+    }
+    private func grantLine(_ row:Metric,old:Bool)->some View {
+        let expired=row.expired(data.now), n=row.percent ?? 0
+        let blocked = expired || row.unavailable == true
+        let color=old || blocked ? ink.muted : n<=15 ? ink.warning : ink.teal
+        return VStack(alignment:.leading,spacing:5){
+            HStack(alignment:.firstTextBaseline){
+                Text(row.label).font(.system(size:12.5))
+                Spacer()
+                if expired { Text("待核对").foregroundStyle(ink.muted) }
+                else {
+                    HStack(alignment:.firstTextBaseline,spacing:5){
+                        Text(row.amountLeft ?? "—").font(.system(size:17,weight:.semibold)).foregroundStyle(color)
+                        Text("/ "+(row.amountTotal ?? "—")).font(.system(size:13)).foregroundStyle(ink.muted)
+                    }.monospacedDigit().lineLimit(1)
+                }
+            }
+            GeometryReader { g in
+                ZStack(alignment:.leading){
+                    Capsule().fill(ink.rule)
+                    if !expired && n>0 {Capsule().fill(color).frame(width:max(1,g.size.width*min(n,100)/100))}
+                }
+            }.frame(height:5)
+            if data.scope == .api && !expired {
+                HStack{
+                    if row.unavailable == true, let status=row.grantStatus {Text(status)}
+                    else if let spent=row.spent {Text((row.label.contains("共享") ? "已抵扣 " : "已用 ")+spent)}
+                    Spacer()
+                    if let end=row.endDate { Text(end.replacingOccurrences(of:"-",with:"/")+" 到期") }
+                }.font(.system(size:11.5)).monospacedDigit().foregroundStyle(ink.muted)
+            }
+        }.help(row.startDate.map{"发放日期："+$0} ?? "按账单中已发放的赠金显示")
+    }
+    private func usageParts(_ parts:[Metric])->some View {
+        VStack(alignment:.leading,spacing:5){
+            Text("已用明细 · 占本周总额度").font(.system(size:11.5,weight:.medium)).foregroundStyle(ink.muted)
+            LazyVGrid(columns:[GridItem(.flexible(),spacing:26),GridItem(.flexible())],spacing:4){
+                ForEach(parts.indices,id:\.self){i in
+                    HStack(spacing:4){
+                        Text(parts[i].label).foregroundStyle(ink.muted)
+                        Spacer(minLength:2)
+                        Text(parts[i].display).monospacedDigit().fontWeight(.semibold)
+                    }.font(.system(size:12)).accessibilityElement(children:.combine)
+                }
+            }
+        }.padding(.top,3)
+    }
+    private func connection(_ s:Source)->some View {
+        let item=data.reports[s.id], loading=data.running.contains(s.id)
+        let detected=item?.detected ?? ""
+        let isApp = !detected.isEmpty && detected != "CLI"
+        let ready=item?.useful == true
+        let old=item?.old(data.now,s) == true
+        let shared = item?.rows?.first?.label=="每周共享额度"
+        let allInactive = s.grant && item?.rows?.allSatisfy{$0.unavailable == true} == true
+        let someInactive = s.grant && item?.rows?.contains(where:{$0.unavailable == true}) == true
+        let success = s.grant ? (allInactive ? "所列赠金均已停用" : item?.rows?.first?.display ?? "已读取赠金") : shared ? "本周剩余 "+(item?.rows?.first?.display ?? "—") : "已读取额度"
+        let state=ready ? (item?.previousWindow==true ? "上次核对 · 请刷新" : s.grant && item?.stale==true ? "已打开页快照 · "+success : old || item?.rows?.first?.expired(data.now)==true ? "数据已过期" : success) : item?.error ?? "等待检查"
+        let symbol = ready && !old ? (someInactive ? "exclamationmark.circle" : "checkmark.circle.fill") : (item?.absent == true ? "circle.dashed" : "exclamationmark.circle")
+        let problemText = s.id=="grokWeb" && state.contains("未登录") ? "网页未登录 · 余额未知" : state
+        let detail = s.grant && !ready ? "待核对 · "+problemText : problemText
+        return HStack(spacing:8){
+            Image(systemName:symbol).foregroundStyle(ready && !old && !someInactive ? ink.teal : ink.muted).font(.system(size:15)).accessibilityHidden(true)
+            VStack(alignment:.leading,spacing:4){
+                HStack(spacing:6){
+                    Text(s.name).font(.system(size:13.5,weight:.semibold)).fixedSize()
+                    Text(s.scope.rawValue).font(.system(size:11.5)).foregroundStyle(ink.muted)
+                    if s.id=="openaiAPI" {Text("Platform 赠金").font(.system(size:11.5)).foregroundStyle(ink.muted)}
+                    if isApp { Text("已发现应用").font(.system(size:11.5)).foregroundStyle(ink.teal).help(detected) }
+                }
+                Text(loading ? "正在检查…" : detail).font(.system(size:12)).foregroundStyle(ink.muted).lineLimit(2).fixedSize(horizontal:false,vertical:true)
+            }.help([s.origin,detected].filter{!$0.isEmpty}.joined(separator:" · "))
+            Spacer(minLength:2)
+            if s.url != nil || (s.command != nil && !ready) {
+                let action=s.url != nil ? (s.browser && state.contains("登录") ? "去登录" : "打开网页") : "复制登录命令"
+                Button(action){data.open(s)}.controlSize(.small).help(s.command ?? s.url ?? "").accessibilityLabel(s.name+" · "+action)
+            }
+            if loading {ProgressView().controlSize(.small).frame(width:23)}
+            else {Button{data.refresh(force:true,one:s.id)}label:{Image(systemName:"arrow.clockwise").font(.system(size:13)).frame(width:23,height:27).contentShape(Rectangle())}.buttonStyle(.plain).foregroundStyle(ink.teal).help("单独刷新 "+s.name).accessibilityLabel("刷新 "+s.name+" "+s.scope.rawValue)}
+        }.padding(.vertical,9)
+    }
+    private func problem(_ s:Source)->some View {
+        let loading=data.running.contains(s.id), msg=data.reports[s.id]?.error ?? "等待刷新"
+        return HStack(spacing:8){
+            VStack(alignment:.leading,spacing:3){
+                HStack(spacing:6){Text(s.name).font(.system(size:13.5,weight:.medium));Text(s.scope.rawValue).font(.system(size:11.5)).foregroundStyle(ink.muted)}
+                Text(loading ? "检查中…" : msg).font(.system(size:12)).foregroundStyle(ink.muted)
+            }.help(s.origin)
+            Spacer()
+            if !loading && (s.url != nil || s.command != nil){
+                Button(s.url != nil ? "打开网页" : "复制登录命令"){data.open(s)}.controlSize(.small).help(s.command ?? s.url ?? "")
+            }
+        }.padding(.vertical,9)
+    }
+}
+@MainActor private final class Accessory:NSObject,NSApplicationDelegate,NSPopoverDelegate {
+    private var item:NSStatusItem!
+    private let popover=NSPopover(), monitor=Monitor()
+    private var qaFolder:URL?
+    func applicationDidFinishLaunching(_ notification:Notification){
+        NSApp.setActivationPolicy(.accessory)
+        item=NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength);item.autosaveName="AIQuotaMenuStatus"
+        guard let b=item.button else {NSApp.terminate(nil);return}
+        b.image=NSImage(systemSymbolName:"gauge.with.dots.needle.50percent",accessibilityDescription:"额度")
+        b.image?.isTemplate=true;b.imagePosition = .imageLeading;b.title=" AI";b.font = .systemFont(ofSize:12,weight:.semibold);b.toolTip="AI 额度 · 点击查看剩余用量";b.setAccessibilityLabel("AI 额度")
+        b.target=self;b.action = #selector(toggle)
+        let h=min(594,max(360,(NSScreen.main?.visibleFrame.height ?? 720)-52))
+        popover.behavior = .transient;popover.animates=false;popover.delegate=self
+        let controller=NSHostingController(rootView:Panel(data:monitor,panelHeight:h))
+        controller.sizingOptions=[.preferredContentSize, .intrinsicContentSize]
+        popover.contentViewController=controller;popover.contentSize=NSSize(width:410,height:min(594,h))
+        NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(wake),name:NSWorkspace.didWakeNotification,object:nil)
+        monitor.begin()
+        if CommandLine.arguments.contains("--verify-menu") || monitor.audit {
+            qaFolder=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("AIQuotaMenu/build/verification")
+            if let dest=qaFolder {try? FileManager.default.createDirectory(at:dest,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])}
+            verify(0)
+        }
+    }
+    @objc private func wake(){monitor.tick()}
+    func applicationWillTerminate(_ notification:Notification){monitor.stop()}
+    func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool{if !popover.isShown{toggle()};return false}
+    @objc private func toggle(){
+        if popover.isShown {popover.performClose(nil);return}
+        guard let b=item.button else{return};monitor.now=Date();if monitor.auto{monitor.refresh(opening:true)}
+        popover.show(relativeTo:b.bounds,of:b,preferredEdge:.minY);popover.contentViewController?.view.window?.makeKey()
+    }
+    private func verify(_ n:Int){
+        if !monitor.running.isEmpty && n<136 {DispatchQueue.main.asyncAfter(deadline:.now()+0.5){self.verify(n+1)};return}
+        // Keep the real popover open through QA tab changes if another window takes focus.
+        popover.behavior = .applicationDefined
+        if !popover.isShown {item.button?.performClick(nil)}
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.75){
+            self.save("overview");self.monitor.scope = .sources
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
+                self.save("sources");self.monitor.scope = .web
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                self.save("web");self.popover.contentViewController?.view.appearance=NSAppearance(named:.darkAqua);self.monitor.scope = .agent
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                    self.save("agent-dark");self.popover.contentViewController?.view.appearance=NSAppearance(named:.aqua);self.monitor.scope = .api
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.55){
+                        self.save("api-light")
+                        self.monitor.googlePanel=true;self.monitor.scope = .rewards
+                        DispatchQueue.main.asyncAfter(deadline:.now()+0.65){
+                            self.save("benefits-light")
+                            if self.monitor.audit {self.finishAudit();return}
+                            self.monitor.ensureRewards(force:true);self.verifyRewards(0)
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+    private func finishAudit(){
+        monitor.scope = .all;popover.contentViewController?.view.appearance=nil
+        if popover.isShown {item.button?.performClick(nil)}
+        save("closed");qaFolder=nil;popover.behavior = .transient;monitor.audit=false
+    }
+    private func verifyRewards(_ n:Int){
+        if (!monitor.rewardRunning.isEmpty || !monitor.rewardLoaded) && n<300 {
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.5){self.verifyRewards(n+1)};return
+        }
+        self.monitor.googlePanel=false;self.monitor.scope = .rewards
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.45){
+            self.save("rewards-light");self.monitor.scope = .all
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.55){
+                self.save("overview-light");self.popover.contentViewController?.view.appearance=nil
+                if self.popover.isShown {self.item.button?.performClick(nil)}
+                self.save("closed");self.qaFolder=nil;self.popover.behavior = .transient
+            }
+        }
+    }
+    private func save(_ label:String){
+        guard let folder=qaFolder, let b=item.button, let v=popover.contentViewController?.view else{return}
+        let frame=b.window?.frame ?? .zero
+        if label=="closed",let rep=b.bitmapImageRepForCachingDisplay(in:b.bounds){
+            b.cacheDisplay(in:b.bounds,to:rep);try? rep.representation(using:.png,properties:[:])?.write(to:folder.appendingPathComponent("status-button.png"),options:.atomic)
+        }
+        var report:[String:Any]=["detected":monitor.reports.compactMapValues{r in r.detected?.isEmpty==false ? r.detected : nil},"states":monitor.reports.mapValues{$0.error ?? "ok"},"statusVisible":item.isVisible,"statusTitle":b.title,"hasImage":b.image != nil,"popoverHeight":popover.contentSize.height,"statusFrame":NSStringFromRect(frame),"policy":NSApp.activationPolicy().rawValue,"popoverShown":popover.isShown,"windowVisible":v.window?.isVisible ?? false,"scope":monitor.scope.rawValue,"active":monitor.active.map(\.id),"other":monitor.pending.map(\.id),"width":v.bounds.width,"height":v.bounds.height,"loginEnabled":monitor.login,"time":stamp(Date(),"yyyy-MM-dd HH:mm:ss")]
+        report["net"]=monitor.reports["openaiAPI"]?.net ?? "unknown"
+        report["allowance"]=monitor.reports["openaiAPI"]?.allowance ?? "unknown"
+        report["studio"]=monitor.reports["geminiAPI"]?.eligible ?? "unknown"
+        report["openaiSnapshot"]=monitor.reports["openaiAPI"]?.stale ?? false
+        for key in ["geminiAPI","openaiAPI","codex","googleBenefits","chatgpt"] {
+            report[key]=monitor.reports[key]?.rows?.map{[$0.label,$0.display,$0.endDate ?? $0.resetLabel(Date())].joined(separator:" ")} ?? []
+        }
+        report["rewards"]=monitor.rewards.map{$0.id+" | "+$0.state+" | "+$0.detail}
+        report["rewardAuto"]=monitor.rewardAuto.mapValues{$0 ? "on" : "off"}
+        report["grokWebRows"]=monitor.reports["grokWeb"]?.rows?.map{$0.label+" "+$0.display} ?? []
+        report["grokUsage"]=monitor.reports["grokWeb"]?.parts?.map{$0.label+" "+$0.display} ?? []
+        report["grokCLI"]=monitor.reports["grok"]?.rows?.map{$0.label+" "+$0.display+" "+$0.resetLabel(Date())} ?? []
+        try? JSONSerialization.data(withJSONObject:report,options:[.prettyPrinted,.sortedKeys]).write(to:folder.appendingPathComponent(label+".json"),options:.atomic)
+        if popover.isShown,let rep=v.bitmapImageRepForCachingDisplay(in:v.bounds){v.layoutSubtreeIfNeeded();v.cacheDisplay(in:v.bounds,to:rep);try? rep.representation(using:.png,properties:[:])?.write(to:folder.appendingPathComponent(label+".png"),options:.atomic)}
+    }
+}
+@main private struct Entry {
+    @MainActor static func main(){let app=NSApplication.shared;let delegate=Accessory();app.delegate=delegate;withExtendedLifetime(delegate){app.run()}}
+}

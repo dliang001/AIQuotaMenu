@@ -1,0 +1,13 @@
+# Default deny: add new source files intentionally.
+/*
+!/.gitignore
+!/AIQuotaMenu.swift
+!/Info.plist
+!/README.md
+!/benefits.mjs
+!/build.sh
+!/grants.mjs
+!/profiles.mjs
+!/quota.mjs
+!/rewards.mjs
+!/test.mjs
