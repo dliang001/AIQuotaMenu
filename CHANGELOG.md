@@ -1,5 +1,15 @@
 # 变更记录 / Changelog
 
+## 2026-12-20 · 开源与社区 / Open source and community
+
+本次为仓库与文档更新，应用仍为 2.0 Beta 2，没有发布新安装包。
+
+- 采用 [GPL-3.0-only](LICENSE)，构建时附带许可文本。新增贡献指南、行为准则、PR 模板、讨论区及私密漏洞报告入口。
+- 保护主分支，要求通过敏感信息扫描与 macOS 构建测试，外部贡献的工作流需先审批。
+- 更新中英文首页，增加横幅、徽章、模拟数据界面、安装步骤、平台对照表和开发计划。
+
+Repository update only; no new installer or app version. Adopted GPL-3.0-only and bundled the licence in builds. Added contribution guidance, conduct rules, a PR template, Discussions and private reporting. Protected `main` with required secret scanning and macOS checks. Both guides now include native screenshots with synthetic data, setup steps, a support matrix and a roadmap.
+
 ## 2.0 Beta 2 · 简体中文 / English
 
 - 首次授权页和齿轮菜单可以即时切换语言。选择保存在本机，不重置账号、权限、刷新模式或已读取的额度。清除设置后恢复系统默认选择。
