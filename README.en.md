@@ -1,8 +1,8 @@
 # Yuguang · AIQuotaMenu
 
-A macOS menu bar utility for AI quotas, billing credits and membership benefits. Chinese UI. [简体中文](README.md) · [Privacy](PRIVACY.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md)
+A macOS menu bar utility for AI quotas, billing credits and membership benefits. English and Simplified Chinese UI. [简体中文](README.md) · [Privacy](PRIVACY.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md)
 
-**2.0 Beta 1 — private evaluation.** No public release or open-source licence has been granted. Source builds require macOS 14+, Xcode Command Line Tools and Node.js 22+. No npm dependencies. The web features require Google Chrome in `/Applications`; other sources work without Chrome. Provider-specific CLIs and desktop apps are only needed for the sources you select.
+**2.0 Beta 2 — public source preview.** No notarized installer is available. An open-source licence has not been granted. Source builds require macOS 14+, Xcode Command Line Tools and Node.js 22+. No npm dependencies. The web features require Google Chrome in `/Applications`; other sources work without Chrome. Provider-specific CLIs and desktop apps are only needed for the sources you select.
 
 ```sh
 node --test test.mjs
@@ -11,10 +11,12 @@ node --test test.mjs
 open build/AIQuotaMenu.app
 ```
 
-1. Click the menu bar gauge. Select individual sources under **隐私与来源** and confirm with **允许所选来源**. Nothing is selected on first launch or upgrade from v1. Manual refresh is the default. No developer accounts or sessions are bundled.
-2. Go to **来源** and add an independent Google or OpenAI login. Log in yourself on the official website, then click **核对**. Each group refreshes its selected profile only. Existing Chrome debugging is an advanced opt-in, not required for independent logins.
-3. Press ⌘R to refresh approved quotas. Enabling **自动** schedules checks. Desktop claims require separate permission and a per-client switch. Avoid running them while working in the client. Results depend on provider availability, current login, region and UI language. Never assume an unknown balance is zero.
-4. Settings → **隐私与来源**: deselect sources to revoke, or use the bottom reset command after closing dedicated windows. Reset moves registered browser profiles to Trash. Empty Trash yourself only after review.
+**Language:** Choose **English** or **简体中文** on the first screen or in the gear menu. Changes are immediate and saved on this Mac. The default is Simplified Chinese for a Chinese primary system language, English otherwise. This changes the app only, not websites, account nicknames or provider messages.
+
+1. Click the menu bar gauge. Select individual sources under **Privacy & Sources** and confirm with **Allow selected sources**. Nothing is selected on first launch or upgrade from v1. Manual refresh is the default. No developer accounts or sessions are bundled.
+2. Go to **Sources** and add an independent Google or OpenAI login. Log in yourself on the official website, then click **Verify**. Each group refreshes its selected profile only. Existing Chrome debugging is an advanced opt-in, not required for independent logins.
+3. Press ⌘R to refresh approved quotas. Enabling **Auto** schedules checks. Desktop claims require separate permission and a per-client switch. Avoid running them while working in the client. Results depend on provider availability, current login, region and UI language. Never assume an unknown balance is zero.
+4. Settings → **Privacy & Sources**: deselect sources to revoke, or use the bottom reset command after closing dedicated windows. Reset moves registered browser profiles to Trash. Empty Trash yourself only after review.
 
 | Source | Scope |
 |---|---|

@@ -208,6 +208,14 @@ private enum ProfileCleanup {
     private static var saved:Set<String> { Set(UserDefaults.standard.stringArray(forKey:consentKey) ?? []) }
     @Published var allowed=Monitor.saved
     @Published var editingPrivacy=Monitor.saved.isEmpty
+    @Published private(set) var language = AppLanguage.saved(in: UserDefaults.standard)
+    var languageChanged: ((AppLanguage) -> Void)?
+    func setLanguage(_ selection: AppLanguage) {
+        UserDefaults.standard.set(selection.rawValue, forKey: AppLanguage.key)
+        guard selection != language else { return }
+        language = selection
+        languageChanged?(language)
+    }
     @Published var draft=Monitor.saved
     @Published var confirmReset=false
     var shared:Bool { allowed.contains("sharedChrome") }
@@ -250,7 +258,9 @@ private enum ProfileCleanup {
             }
         } catch {toast("资料未全部移除，请退出独立 Chrome 后重试");return}
         let d=UserDefaults.standard
-        for k in [Self.consentKey,"refresh.v2.auto","localWebProfiles","activeWeb.openai","activeWeb.google","manualOnly","webOff","googleBenefitAlerts","alerts.v2"] {d.removeObject(forKey:k)}
+        for k in [Self.consentKey,AppLanguage.key,"refresh.v2.auto","localWebProfiles","activeWeb.openai","activeWeb.google","manualOnly","webOff","googleBenefitAlerts","alerts.v2"] {d.removeObject(forKey:k)}
+        language = AppLanguage.saved(in: d)
+        languageChanged?(language)
         for r in rewardDefaults {for prefix in ["autoClaim.","reward.v2."] {d.removeObject(forKey:prefix+r.id)}}
         accounts=[];current=[:];sessionState=[:];pendingRemove=nil;renameID=nil;nickname=""
         resetGroup("google");resetGroup("openai");reports=[:];lastAttempt=[:];verifiedSessions=[]
@@ -576,7 +586,7 @@ private enum ProfileCleanup {
     }
     private func requestNotifications(){UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound]){_,_ in}}
     private func notify(_ title:String,_ body:String){
-        let c=UNMutableNotificationContent();c.title=title;c.body=body
+        let c=UNMutableNotificationContent();c.title=language.text(title);c.body=language.text(body)
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier:UUID().uuidString,content:c,trigger:nil))
     }
     func rewardAutoOn(_ id:String)->Bool { allowed.contains(id) && rewardAuto[id]==true }
@@ -746,20 +756,22 @@ private struct Horizon:View {
     }
 }
 private struct LevelGuide:View {
+    let language: AppLanguage
+    private func tr(_ text: String) -> String { language.text(text) }
     let ink:Ink
     var body:some View {
         HStack(spacing:0){
-            Text("剩余").fontWeight(.medium).foregroundStyle(ink.muted).fixedSize()
+            Text(tr("剩余")).fontWeight(.medium).foregroundStyle(ink.muted).fixedSize()
             Spacer(minLength:6)
             ForEach(Level.allCases,id:\.self){level in
                 if level != .ample {Spacer(minLength:4)}
                 HStack(spacing:4){
                     Circle().fill(ink.tone(level,bar:true)).frame(width:7,height:7).accessibilityHidden(true)
-                    Text(level.label).fontWeight(.medium).foregroundStyle(ink.tone(level))
+                    Text(tr(level.label)).fontWeight(.medium).foregroundStyle(ink.tone(level))
                     Text(level.range).monospacedDigit().foregroundStyle(ink.muted)
                 }.accessibilityElement(children:.combine).fixedSize()
             }
-        }.font(.system(size:11)).frame(maxWidth:.infinity).help("按显示的剩余百分比分档。灰色为旧数据或待核实，已用明细不分档。")
+        }.font(.system(size:11)).frame(maxWidth:.infinity).help(tr("按显示的剩余百分比分档。灰色为旧数据或待核实，已用明细不分档。"))
     }
 }
 private struct LevelBar:View {
@@ -776,6 +788,8 @@ private struct LevelBar:View {
     }
 }
 private struct QuotaLine:View {
+    let language: AppLanguage
+    private func tr(_ text: String) -> String { language.text(text) }
     let row:Metric, now:Date, old:Bool, ink:Ink
     var body:some View {
         let expired=row.expired(now) || row.unavailable==true
@@ -785,25 +799,34 @@ private struct QuotaLine:View {
         let reset=row.resetLabel(now)
         let tag=expired ? "待核实" : old ? "旧数据" : n==0 ? "已用完" : (level?.label ?? "")
         let value=expired ? "—" : row.display
-        let description=[row.label,tag,expired ? "" : "剩余"+value,reset].filter{!$0.isEmpty}.joined(separator:"，")
+        let remaining = expired ? "" : tr("剩余") + (language == .english ? " " : "") + tr(value)
+        let description = [tr(row.label),tr(tag),remaining,tr(reset)].filter{!$0.isEmpty}.joined(separator:language == .english ? ", " : "，")
         HStack(spacing:8){
-            Text(row.label).font(.system(size:12.5)).lineLimit(2).fixedSize(horizontal:false,vertical:true).frame(width:128,alignment:.leading)
+            Text(tr(row.label)).font(.system(size:12.5)).lineLimit(2).fixedSize(horizontal:false,vertical:true).frame(width:128,alignment:.leading)
             if row.percent != nil {
                 LevelBar(percent:n,level:level,ink:ink)
                 HStack(spacing:2){
                     if level == .critical {Image(systemName:n==0 ? "minus.circle.fill" : "exclamationmark.triangle.fill").font(.system(size:10))}
-                    Text(value).font(.system(size:14,weight:.semibold)).monospacedDigit()
+                    Text(tr(value)).font(.system(size:14,weight:.semibold)).monospacedDigit()
                 }.foregroundStyle(color).frame(width:56,alignment:.trailing).lineLimit(1)
             } else {
                 Spacer(minLength:0)
-                Text(value).font(.system(size:14,weight:.semibold)).monospacedDigit().foregroundStyle(color).lineLimit(2)
+                Text(tr(value)).font(.system(size:14,weight:.semibold)).monospacedDigit().foregroundStyle(color).lineLimit(2)
             }
-            Text(reset.isEmpty ? (n==0 ? "已用完" : "") : reset).font(.system(size:11.5)).monospacedDigit().foregroundStyle(ink.muted)
+            Text(tr(reset.isEmpty ? (n==0 ? "已用完" : "") : reset)).font(.system(size:11.5)).monospacedDigit().foregroundStyle(ink.muted)
                 .lineLimit(2).multilineTextAlignment(.trailing).fixedSize(horizontal:false,vertical:true).frame(width:112,alignment:.trailing)
         }.frame(minHeight:21).contentShape(Rectangle()).help(description).accessibilityElement(children:.ignore).accessibilityLabel(description)
     }
 }
 private struct Panel: View {
+    private func tr(_ text: String) -> String { data.language.text(text) }
+    private var languagePicker: some View {
+        Picker("语言 / Language",selection:Binding(get:{data.language},set:{data.setLanguage($0)})) {
+            Text("简体中文").tag(AppLanguage.chinese)
+            Text("English").tag(AppLanguage.english)
+        }.labelsHidden().pickerStyle(.segmented).controlSize(.small).frame(width:148)
+            .accessibilityLabel("语言 / Language")
+    }
     @ObservedObject var data:Monitor
     @Environment(\.colorScheme) private var scheme
     let panelHeight:CGFloat
@@ -830,38 +853,38 @@ private struct Panel: View {
             HStack(spacing:6){
                 Text(google ? "Gemini / Google" : "ChatGPT / OpenAI").font(.system(size:14,weight:.semibold)).foregroundStyle(ink.heading)
                 Spacer()
-                Button("＋ 添加账号"){data.addAccount(group)}.controlSize(.small).disabled(items.contains{data.sessionState[$0.id]=="正在打开…"}).help("新建独立 Chrome 资料并打开官网，由你手动登录")
+                Button(tr("＋ 添加账号")){data.addAccount(group)}.controlSize(.small).disabled(items.contains{data.sessionState[$0.id]=="正在打开…"}).help(tr("新建独立 Chrome 资料并打开官网，由你手动登录"))
             }
             if data.shared {
             HStack{
-                Button {data.select(group,context:nil)}label:{Label("现有 Chrome",systemImage:data.current[group]==nil ? "checkmark.circle.fill" : "circle")}.buttonStyle(.plain).foregroundStyle(data.current[group]==nil ? ink.teal : ink.muted).disabled(busy)
+                Button {data.select(group,context:nil)}label:{Label(tr("现有 Chrome"),systemImage:data.current[group]==nil ? "checkmark.circle.fill" : "circle")}.buttonStyle(.plain).foregroundStyle(data.current[group]==nil ? ink.teal : ink.muted).disabled(busy)
                 Spacer()
-                if data.current[group]==nil {Button(busy ? "核对中…" : "核对"){data.checkAccount(group)}.controlSize(.small).disabled(busy)}
+                if data.current[group]==nil {Button(tr(busy ? "核对中…" : "核对")){data.checkAccount(group)}.controlSize(.small).disabled(busy)}
             }
             if data.current[group]==nil {accountRow(group)}
             }
             ForEach(items){item in
                 let chosen=data.current[group]==item.id
                 HStack(spacing:6){
-                    Button {data.loginAccount(item,showLogin:false)}label:{Label(item.label,systemImage:chosen ? "checkmark.circle.fill" : "circle").lineLimit(1).frame(maxWidth:110,alignment:.leading)}.buttonStyle(.plain).foregroundStyle(chosen ? ink.teal : ink.muted).disabled(busy && chosen)
-                    Button {data.renameID=item.id;data.nickname=item.alias ?? "";data.pendingRemove=nil} label:{Image(systemName:"pencil")}.buttonStyle(.plain).help("设置本机昵称")
-                    Text(data.sessionState[item.id] ?? "未打开").help(data.sessionState[item.id] ?? "未打开").lineLimit(1).truncationMode(.tail).font(.system(size:11)).foregroundStyle(ink.muted)
+                    Button {data.loginAccount(item,showLogin:false)}label:{Label(item.alias ?? tr(item.label),systemImage:chosen ? "checkmark.circle.fill" : "circle").lineLimit(1).frame(maxWidth:110,alignment:.leading)}.buttonStyle(.plain).foregroundStyle(chosen ? ink.teal : ink.muted).disabled(busy && chosen)
+                    Button {data.renameID=item.id;data.nickname=item.alias ?? "";data.pendingRemove=nil} label:{Image(systemName:"pencil")}.buttonStyle(.plain).help(tr("设置本机昵称"))
+                    Text(tr(data.sessionState[item.id] ?? "未打开")).help(tr(data.sessionState[item.id] ?? "未打开")).lineLimit(1).truncationMode(.tail).font(.system(size:11)).foregroundStyle(ink.muted)
                     Spacer(minLength:0)
-                    Button(data.opened(item) ? "登录" : "打开"){data.loginAccount(item)}.controlSize(.small).disabled(busy)
-                    if chosen && data.online(item){Button(busy ? "核对中…" : "核对"){data.checkAccount(group)}.controlSize(.small).disabled(busy)}
-                    if data.opened(item){Button {data.closeAccount(item)} label:{Image(systemName:"xmark.circle")}.buttonStyle(.plain).help("关闭此独立 Chrome，保留登录资料").disabled(busy)}
-                    else {Button {data.renameID=nil;data.pendingRemove=item.id} label:{Image(systemName:"trash")}.buttonStyle(.plain).help("移除独立资料…").disabled(busy)}
+                    Button(tr(data.opened(item) ? "登录" : "打开")){data.loginAccount(item)}.controlSize(.small).disabled(busy)
+                    if chosen && data.online(item){Button(tr(busy ? "核对中…" : "核对")){data.checkAccount(group)}.controlSize(.small).disabled(busy)}
+                    if data.opened(item){Button {data.closeAccount(item)} label:{Image(systemName:"xmark.circle")}.buttonStyle(.plain).help(tr("关闭此独立 Chrome，保留登录资料")).disabled(busy)}
+                    else {Button {data.renameID=nil;data.pendingRemove=item.id} label:{Image(systemName:"trash")}.buttonStyle(.plain).help(tr("移除独立资料…")).disabled(busy)}
                 }.font(.system(size:12))
                 if data.renameID==item.id {
                     HStack{
-                        TextField("本机昵称，勿填账号或密码",text:$data.nickname).onSubmit{data.rename(item)}
-                        Button("取消"){data.renameID=nil;data.nickname=""};Button("保存"){data.rename(item)}
+                        TextField(tr("本机昵称，勿填账号或密码"),text:$data.nickname).onSubmit{data.rename(item)}
+                        Button(tr("取消")){data.renameID=nil;data.nickname=""};Button(tr("保存")){data.rename(item)}
                     }.controlSize(.small)
                 }
                 if data.pendingRemove==item.id && !data.opened(item){
-                    Text("移除该独立账号，并将此窗口的所有本地浏览器资料移入废纸篓？不影响官网账号。")
+                    Text(tr("移除该独立账号，并将此窗口的所有本地浏览器资料移入废纸篓？不影响官网账号。"))
                         .font(.caption).foregroundStyle(ink.warning).fixedSize(horizontal:false,vertical:true)
-                    HStack{Button("取消"){data.pendingRemove=nil};Button("确认移除",role:.destructive){data.removeAccount(item)}}.controlSize(.small)
+                    HStack{Button(tr("取消")){data.pendingRemove=nil};Button(tr("确认移除"),role:.destructive){data.removeAccount(item)}}.controlSize(.small)
                 }
             }
         }.font(.system(size:12)).padding(.vertical,8)
@@ -878,43 +901,43 @@ private struct Panel: View {
         let current=data.googleSlot ?? r?.slot ?? 0
         let profileText=number.map{"资料 "+$0+"/"+String(contexts.count)} ?? (contexts.isEmpty ? "当前窗口" : "选择资料")
         return HStack(spacing:6){
-            Text(label).fontWeight(.medium).foregroundStyle(ink.heading)
+            Text(tr(label)).fontWeight(.medium).foregroundStyle(ink.heading)
             if let item=data.selectedAccount(group){
-                Spacer();Text(item.label).lineLimit(1).foregroundStyle(ink.teal)
-                Button("管理"){data.scope = .sources}.controlSize(.small)
+                Spacer();Text(item.alias ?? tr(item.label)).lineLimit(1).foregroundStyle(ink.teal)
+                Button(tr("管理")){data.scope = .sources}.controlSize(.small)
             } else if !data.shared {
-                Spacer();Button("添加独立账号"){data.scope = .sources}.controlSize(.small)
+                Spacer();Button(tr("添加独立账号")){data.scope = .sources}.controlSize(.small)
             } else {
-                if google { Text(count).foregroundStyle(ink.muted) }
+                if google { Text(tr(count)).foregroundStyle(ink.muted) }
             Spacer(minLength:1)
             Menu {
-                Button("自动匹配账单窗口"){data.select(group,context:nil)}
+                Button(tr("自动匹配账单窗口")){data.select(group,context:nil)}
                 ForEach(contexts.indices,id:\.self){i in
-                    Button((contexts[i]==active ? "✓  " : "")+"Chrome 资料 \(i+1)"){data.select(group,context:contexts[i])}
+                    Button(tr((contexts[i]==active ? "✓  " : "")+"Chrome 资料 \(i+1)")){data.select(group,context:contexts[i])}
                 }
                 if google {
                     Divider()
                     ForEach(slots,id:\.self){ix in
-                        Button((ix==current ? "✓  " : "")+(ix==0 ? "默认账号" : "账号槽 \(ix)")){
+                        Button(tr((ix==current ? "✓  " : "")+(ix==0 ? "默认账号" : "账号槽 \(ix)"))){
                             data.select(group,context:number==nil ? nil : active,slot:ix)
                         }
                     }
-                    Button("在 Google One 核对账号 ↗"){data.portal("one")}
+                    Button(tr("在 Google One 核对账号 ↗")){data.portal("one")}
                 }
-            } label:{Text(profileText+(google ? (current==0 ? " · 默认" : " · 槽 \(current)") : ""))}
+            } label:{Text(tr(profileText+(google ? (current==0 ? " · 默认" : " · 槽 \(current)") : "")))}
             .fixedSize().controlSize(.small).disabled(data.busy(group))
-            .help("只列已连接且有相关页面的 Chrome 资料；资料数不是账号总数。多账号请分别打开对应的账单或权益页，再重新核对。选择只在本次运行有效。")
+            .help(tr("只列已连接且有相关页面的 Chrome 资料；资料数不是账号总数。多账号请分别打开对应的账单或权益页，再重新核对。选择只在本次运行有效。"))
             }
         }.font(.system(size:11.5)).padding(.vertical,5)
     }
     private func benefitLine(_ name:String,_ detail:String,_ action:String,_ key:String,_ highlighted:Bool=false,_ path:String="")->some View {
         HStack(spacing:8){
             VStack(alignment:.leading,spacing:3){
-                Text(name).font(.system(size:13.5,weight:.semibold)).foregroundStyle(ink.heading)
-                Text(detail).font(.system(size:12)).foregroundStyle(highlighted ? ink.warning : ink.muted).fixedSize(horizontal:false,vertical:true)
+                Text(tr(name)).font(.system(size:13.5,weight:.semibold)).foregroundStyle(ink.heading)
+                Text(tr(detail)).font(.system(size:12)).foregroundStyle(highlighted ? ink.warning : ink.muted).fixedSize(horizontal:false,vertical:true)
             }
             Spacer(minLength:3)
-            Button(action+" ↗"){data.portal(key,path:path)}.font(.system(size:11.5,weight:.medium)).controlSize(.small).fixedSize().help("打开官方页面，不自动提交").accessibilityLabel(name+" · "+action)
+            Button(tr(action)+" ↗"){data.portal(key,path:path)}.font(.system(size:11.5,weight:.medium)).controlSize(.small).fixedSize().help(tr("打开官方页面，不自动提交")).accessibilityLabel(tr(name)+" · "+tr(action))
         }.padding(.vertical,7)
     }
     private var googleView:some View {
@@ -922,60 +945,60 @@ private struct Panel: View {
         return VStack(spacing:0){
             if data.allowed.contains("googleBenefits") {
                 HStack(spacing:6){
-                    Text(r?.sub ?? "Google 权益").font(.system(size:13,weight:.semibold)).foregroundStyle(ink.heading)
+                    Text(tr(r?.sub ?? "Google 权益")).font(.system(size:13,weight:.semibold)).foregroundStyle(ink.heading)
                     Spacer(minLength:0)
-                    Toggle("提醒",isOn:Binding(get:{data.googleAlerts},set:{data.setGoogleAlerts($0)})).toggleStyle(.switch).controlSize(.mini).font(.system(size:11)).help("发现明确的领取入口时提醒，不自动兑换")
-                    Button(googleBusy ? "检查中…" : "重新核对"){data.checkGoogle()}.controlSize(.small).disabled(googleBusy)
+                    Toggle(tr("提醒"),isOn:Binding(get:{data.googleAlerts},set:{data.setGoogleAlerts($0)})).toggleStyle(.switch).controlSize(.mini).font(.system(size:11)).help(tr("发现明确的领取入口时提醒，不自动兑换"))
+                    Button(tr(googleBusy ? "检查中…" : "重新核对")){data.checkGoogle()}.controlSize(.small).disabled(googleBusy)
                 }.padding(.vertical,8)
                 accountRow("google")
                 if let total=r?.listed, let matched=r?.detailsRead {
                     let actions=(r?.rows ?? []).filter{$0.offer==true && $0.target=="benefit"}.count
-                    Text("会员明细 \(matched)/\(total) · 已核实 \(actions) 个领取入口，需确认资格")
+                    Text(tr("会员明细 \(matched)/\(total) · 已核实 \(actions) 个领取入口，需确认资格"))
                         .font(.system(size:11.5)).foregroundStyle(ink.teal).frame(maxWidth:.infinity,alignment:.leading).padding(.bottom,5)
                 }
                 if let note=r?.periodNote {
                     let posted=studio?.rows?.first?.startDate.map{" · 入账 "+$0} ?? ""
-                    Text(note+posted).font(.system(size:11.5)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.bottom,5)
+                    Text(tr(note+posted)).font(.system(size:11.5)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.bottom,5)
                 }
                 line
                 benefitLine("AI Studio · 共享抵扣",geminiAPIDetail(),studio?.offer==true ? "去领取" : "核对","studio",studio?.offer==true)
                 line
-                if r?.previousWindow==true {Text("上次核对 · 请点「重新核对」更新当前窗口").font(.caption).foregroundStyle(ink.warning).padding(5)}
+                if r?.previousWindow==true {Text(tr("上次核对 · 请点「重新核对」更新当前窗口")).font(.caption).foregroundStyle(ink.warning).padding(5)}
                 if let rows=r?.rows,!rows.isEmpty {
                     ForEach(rows.indices,id:\.self){ i in
                         let m=rows[i]
                         benefitLine(m.label,m.value ?? "待核实",m.action ?? "查看",m.target ?? "perks",m.offer==true,m.path ?? "");line
                     }
-                    if let note=r?.note,!note.isEmpty {Text(note).font(.caption).foregroundStyle(ink.warning).padding(6)}
+                    if let note=r?.note,!note.isEmpty {Text(tr(note)).font(.caption).foregroundStyle(ink.warning).padding(6)}
                 }else{
                     benefitLine("Google One",r?.error ?? (googleBusy ? "正在核对会员权益…" : "点「重新核对」读取会员权益"),"官网","perks");line
                     benefitLine("开发者计划","查看每月赠金、领取条件和结算账号","官网","dev")
                 }
             }else{
-                Text("尚未授权 Google 权益").padding(.top,20);Button("选择来源"){data.privacy()}.padding(10)
+                Text(tr("尚未授权 Google 权益")).padding(.top,20);Button(tr("选择来源")){data.privacy()}.padding(10)
             }
         }
     }
     private var rewardsView: some View {
         VStack(spacing:0){
             HStack{
-                Text("自动领取与监控").font(.system(size:12,weight:.semibold))
+                Text(tr("自动领取与监控")).font(.system(size:12,weight:.semibold))
                 Spacer()
-                Button("检查更新"){data.ensureRewards(force:true)}.controlSize(.small).disabled(!data.rewardRunning.isEmpty || data.allowed.isDisjoint(with:rewardDefaults.map(\.id)))
+                Button(tr("检查更新")){data.ensureRewards(force:true)}.controlSize(.small).disabled(!data.rewardRunning.isEmpty || data.allowed.isDisjoint(with:rewardDefaults.map(\.id)))
             }.foregroundStyle(ink.muted).padding(.vertical,9)
             line
             ForEach(data.rewards.filter{data.allowed.contains($0.id)}){item in rewardRow(item);line}
-            Button("管理签到来源"){data.privacy()}.padding(.vertical,8)
-            Text("仅检查已授权的客户端。开启自动领取后，将在自动模式下使用客户端当前账号。")
+            Button(tr("管理签到来源")){data.privacy()}.padding(.vertical,8)
+            Text(tr("仅检查已授权的客户端。开启自动领取后，将在自动模式下使用客户端当前账号。"))
                 .font(.system(size:11.5)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,8)
-            Text("账单与重置券").font(.system(size:12,weight:.semibold)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.top,3).padding(.bottom,6)
+            Text(tr("账单与重置券")).font(.system(size:12,weight:.semibold)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.top,3).padding(.bottom,6)
             line
             monitorRow("OpenAI API",detail:openAIDetail(),warn:data.reports["openaiAPI"]?.rows?.allSatisfy{$0.unavailable==true} == true)
             line
             monitorRow("Gemini API",detail:geminiAPIDetail())
             line
             monitorRow("Codex 重置券",detail:codexCouponDetail())
-            Text("Google 月赠及其他权益请在「Google 权益」核对。")
+            Text(tr("Google 月赠及其他权益请在「Google 权益」核对。"))
                 .font(.system(size:11.5)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,8)
         }
     }
@@ -985,24 +1008,26 @@ private struct Panel: View {
         return VStack(alignment:.leading,spacing:5){
             HStack(spacing:5){
                 Text(item.name).font(.system(size:13.5,weight:.semibold)).fixedSize()
-                Text(item.kind=="daily" ? "每日" : "活动").font(.system(size:10.5)).foregroundStyle(ink.muted).fixedSize()
-                Text(item.title).font(.system(size:11.5)).foregroundStyle(ink.muted).lineLimit(1)
+                if data.language == .chinese || item.kind != "daily" {
+                    Text(tr(item.kind=="daily" ? "每日" : "活动")).font(.system(size:10.5)).foregroundStyle(ink.muted).fixedSize()
+                }
+                Text(tr(item.title)).font(.system(size:11.5)).foregroundStyle(ink.muted).lineLimit(1)
                 Spacer(minLength:2)
-                Text("自动领取").font(.system(size:11)).foregroundStyle(ink.muted)
+                Text(tr("自动领取")).font(.system(size:11)).foregroundStyle(ink.muted)
                 Toggle("",isOn:Binding(get:{data.rewardAutoOn(item.id)},set:{data.setRewardAuto(item.id,$0)})).labelsHidden().toggleStyle(.switch).controlSize(.mini)
-                    .help(item.kind=="daily" ? "每天检查；可领取时自动点击官方签到按钮" : "定时检查奖励中心；出现纯赠送可领取按钮时自动领取，其余只提示")
-                    .accessibilityLabel((item.kind=="daily" ? "自动领取 " : "自动领取 ")+item.name)
+                    .help(tr(item.kind=="daily" ? "每天检查；可领取时自动点击官方签到按钮" : "定时检查奖励中心；出现纯赠送可领取按钮时自动领取，其余只提示"))
+                    .accessibilityLabel(tr("自动领取")+" "+item.name)
                 if running {ProgressView().controlSize(.small).frame(width:20,height:22)}
-                else {Button{data.refreshRewards(item.id)}label:{Image(systemName:"arrow.clockwise").font(.system(size:12)).frame(width:20,height:22).contentShape(Rectangle())}.buttonStyle(.plain).foregroundStyle(ink.teal).help("检查 "+item.name)}
+                else {Button{data.refreshRewards(item.id)}label:{Image(systemName:"arrow.clockwise").font(.system(size:12)).frame(width:20,height:22).contentShape(Rectangle())}.buttonStyle(.plain).foregroundStyle(ink.teal).help(tr("检查 "+item.name))}
             }
             HStack(alignment:.center,spacing:8){
                 VStack(alignment:.leading,spacing:3){
-                    Text(running && item.state=="unchecked" ? "正在检查…" : item.detail).font(.system(size:12)).foregroundStyle(claimable ? ink.warning : ink.muted).fixedSize(horizontal:false,vertical:true).lineLimit(3)
-                    if let t=item.checkedAt {Text("检查于 "+stamp(Date(timeIntervalSince1970:t))).font(.system(size:11)).foregroundStyle(ink.muted)}
+                    Text(tr(running && item.state=="unchecked" ? "正在检查…" : item.detail)).font(.system(size:12)).foregroundStyle(claimable ? ink.warning : ink.muted).fixedSize(horizontal:false,vertical:true).lineLimit(3)
+                    if let t=item.checkedAt {Text(tr("检查于 "+stamp(Date(timeIntervalSince1970:t)))).font(.system(size:11)).foregroundStyle(ink.muted)}
                 }
                 Spacer(minLength:2)
-                if claimable {Button("领取"){data.claimReward(item.id)}.controlSize(.small).buttonStyle(.borderedProminent).disabled(running)}
-                else if item.state=="needs_login" || item.state=="busy" {Button("打开客户端"){data.openRewardClient(item.id)}.controlSize(.small)}
+                if claimable {Button(data.language == .english ? "Claim" : "领取"){data.claimReward(item.id)}.controlSize(.small).buttonStyle(.borderedProminent).disabled(running)}
+                else if item.state=="needs_login" || item.state=="busy" {Button(tr("打开客户端")){data.openRewardClient(item.id)}.controlSize(.small)}
             }
         }.padding(.vertical,8)
     }
@@ -1010,11 +1035,11 @@ private struct Panel: View {
         HStack(alignment:.top,spacing:8){
             Image(systemName:"eye").font(.system(size:12)).foregroundStyle(ink.muted).padding(.top,2)
             VStack(alignment:.leading,spacing:3){
-                Text(title).font(.system(size:13,weight:.semibold))
-                Text(detail).font(.system(size:12)).foregroundStyle(warn ? ink.warning : ink.muted).fixedSize(horizontal:false,vertical:true).lineLimit(3)
+                Text(tr(title)).font(.system(size:13,weight:.semibold))
+                Text(tr(detail)).font(.system(size:12)).foregroundStyle(warn ? ink.warning : ink.muted).fixedSize(horizontal:false,vertical:true).lineLimit(3)
             }
             Spacer(minLength:2)
-            Text("仅监控").font(.system(size:11)).foregroundStyle(ink.muted).fixedSize()
+            Text(tr("仅监控")).font(.system(size:11)).foregroundStyle(ink.muted).fixedSize()
         }.padding(.vertical,7)
     }
     private func openAIDetail()->String {
@@ -1041,39 +1066,43 @@ private struct Panel: View {
     private var startPanel:some View {
         VStack(spacing:12){
             Image(systemName:"gauge.with.dots.needle.0percent").font(.system(size:34,weight:.light)).foregroundStyle(ink.teal).accessibilityHidden(true)
-            Text("尚未读取额度").font(.system(size:18,weight:.semibold)).foregroundStyle(ink.heading)
-            Text("手动模式已开启。刷新只查询额度，不会领取权益。")
+            Text(tr("尚未读取额度")).font(.system(size:18,weight:.semibold)).foregroundStyle(ink.heading)
+            Text(tr("手动模式已开启。刷新只查询额度，不会领取权益。"))
                 .font(.system(size:12)).foregroundStyle(ink.muted).multilineTextAlignment(.center).fixedSize(horizontal:false,vertical:true)
             HStack(spacing:16){
-                Button{data.manual()}label:{Label("刷新额度  ⌘R",systemImage:"arrow.clockwise").padding(.horizontal,6)}.buttonStyle(.borderedProminent).tint(ink.selection).disabled(data.refreshDisabled)
-                Button("管理账号"){data.scope = .sources}.buttonStyle(.plain).foregroundStyle(ink.teal)
+                Button{data.manual()}label:{Label(tr("刷新额度  ⌘R"),systemImage:"arrow.clockwise").padding(.horizontal,6)}.buttonStyle(.borderedProminent).tint(ink.selection).disabled(data.refreshDisabled)
+                Button(tr("管理账号")){data.scope = .sources}.buttonStyle(.plain).foregroundStyle(ink.teal)
             }.padding(.top,4)
             line.padding(.top,12)
-            LevelGuide(ink:ink)
+            LevelGuide(language:data.language,ink:ink)
         }.frame(maxWidth:.infinity).padding(.vertical,28)
     }
     private var topBar:some View {
         HStack(spacing:8){
             Horizon().frame(width:28,height:28)
-            Text("余光").font(.system(size:19,weight:.semibold)).tracking(1).foregroundStyle(ink.heading).fixedSize()
-            Text("AI 额度").font(.system(size:12,weight:.medium)).foregroundStyle(ink.muted).fixedSize()
+            Text(tr("余光")).font(.system(size:19,weight:.semibold)).tracking(1).foregroundStyle(ink.heading).fixedSize()
+            if data.language == .chinese { Text(tr("AI 额度")).font(.system(size:12,weight:.medium)).foregroundStyle(ink.muted).fixedSize() }
             Spacer(minLength:0)
-            Picker("刷新模式",selection:Binding(get:{data.auto},set:{v in if v != data.auto {data.toggleAuto()}})){
-                Text("自动").tag(true);Text("手动").tag(false)
-            }.pickerStyle(.segmented).labelsHidden().controlSize(.small).frame(width:100).tint(ink.selection).help("手动模式不自动查询或领取，已发起的任务可继续完成")
-            Button{data.scope = .sources}label:{Image(systemName:"person.2").frame(width:26,height:26).contentShape(Rectangle())}.buttonStyle(.plain).help("管理账号").accessibilityLabel("管理账号")
+            Picker(tr("刷新模式"),selection:Binding(get:{data.auto},set:{v in if v != data.auto {data.toggleAuto()}})){
+                Text(tr("自动")).tag(true);Text(tr("手动")).tag(false)
+            }.pickerStyle(.segmented).labelsHidden().controlSize(.small).frame(width:data.language == .english ? 116 : 100).tint(ink.selection).help(tr("手动模式不自动查询或领取，已发起的任务可继续完成"))
+            Button{data.scope = .sources}label:{Image(systemName:"person.2").frame(width:26,height:26).contentShape(Rectangle())}.buttonStyle(.plain).help(tr("管理账号")).accessibilityLabel(tr("管理账号"))
             Button(action:{data.manual()}){
                 ZStack {
                     if data.running.isEmpty {Image(systemName:"arrow.clockwise")}
                     else {ProgressView().controlSize(.small)}
                 }.frame(width:26,height:26).contentShape(Rectangle())
-            }.buttonStyle(.plain).disabled(data.refreshDisabled).keyboardShortcut("r").help("刷新全部额度 ⌘R · 多个 Chrome 资料时短暂切到对应账单窗口").accessibilityLabel(data.running.isEmpty ? "刷新全部额度" : "正在刷新")
+            }.buttonStyle(.plain).disabled(data.refreshDisabled).keyboardShortcut("r").help(tr("刷新全部额度 ⌘R · 多个 Chrome 资料时短暂切到对应账单窗口")).accessibilityLabel(tr(data.running.isEmpty ? "刷新全部额度" : "正在刷新"))
                     Menu {
-                        Button("隐私与来源…"){data.privacy()}.keyboardShortcut(",")
-                        Button(data.login ? "✓  登录时启动" : "登录时启动"){data.toggleLogin()}
+                        Button(tr("隐私与来源…")){data.privacy()}.keyboardShortcut(",")
+                Divider()
+                Button(data.language == .chinese ? "✓  简体中文" : "简体中文") { data.setLanguage(.chinese) }
+                Button(data.language == .english ? "✓  English" : "English") { data.setLanguage(.english) }
+                Divider()
+                        Button(tr(data.login ? "✓  登录时启动" : "登录时启动")){data.toggleLogin()}
                         Divider()
-                        Button("退出余光"){NSApp.terminate(nil)}.keyboardShortcut("q")
-                    } label: {Image(systemName:"gearshape").frame(width:22,height:26)}.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("设置与退出").accessibilityLabel("设置与退出")
+                        Button(tr("退出余光")){NSApp.terminate(nil)}.keyboardShortcut("q")
+                    } label: {Image(systemName:"gearshape").frame(width:22,height:26)}.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help(tr("设置与退出")).accessibilityLabel(tr("设置与退出"))
         }
     }
     private func permission(_ id:String,_ label:String,_ hint:String="")->some View {
@@ -1084,15 +1113,15 @@ private struct Panel: View {
             }
         })) {
             VStack(alignment:.leading,spacing:3){
-                Text(label).font(.system(size:14,weight:.medium))
-                if !hint.isEmpty {Text(hint).font(.system(size:12)).foregroundStyle(ink.muted).fixedSize(horizontal:false,vertical:true)}
+                Text(tr(label)).font(.system(size:14,weight:.medium))
+                if !hint.isEmpty {Text(tr(hint)).font(.system(size:12)).foregroundStyle(ink.muted).fixedSize(horizontal:false,vertical:true)}
             }.frame(maxWidth:.infinity,alignment:.leading)
-        }.toggleStyle(.switch).controlSize(.small).padding(.vertical,7).accessibilityLabel(label+(hint.isEmpty ? "" : "，"+hint))
+        }.toggleStyle(.switch).controlSize(.small).padding(.vertical,7).accessibilityLabel(tr(label)+(hint.isEmpty ? "" : (data.language == .english ? ", " : "，")+tr(hint)))
     }
     private func permissionSection(_ title:String,_ note:String)->some View {
         VStack(alignment:.leading,spacing:5){
-            Text(title).font(.system(size:15,weight:.semibold)).foregroundStyle(ink.heading)
-            Text(note).font(.system(size:12.5)).foregroundStyle(ink.muted).fixedSize(horizontal:false,vertical:true)
+            Text(tr(title)).font(.system(size:15,weight:.semibold)).foregroundStyle(ink.heading)
+            Text(tr(note)).font(.system(size:12.5)).foregroundStyle(ink.muted).fixedSize(horizontal:false,vertical:true)
         }.frame(maxWidth:.infinity,alignment:.leading).padding(.top,16).padding(.bottom,6)
     }
     private var privacyPanel:some View {
@@ -1101,18 +1130,19 @@ private struct Panel: View {
             HStack(spacing:10){
                 Horizon().frame(width:34,height:34)
                 VStack(alignment:.leading,spacing:2){
-                    Text("余光").font(.system(size:20,weight:.semibold)).foregroundStyle(ink.heading)
-                    Text("隐私与来源").font(.system(size:12)).foregroundStyle(ink.muted)
+                    Text(tr("余光")).font(.system(size:20,weight:.semibold)).foregroundStyle(ink.heading)
+                    Text(tr("隐私与来源")).font(.system(size:12)).foregroundStyle(ink.muted)
                 }
                 Spacer()
-                if data.allowed.isEmpty {Button("退出"){NSApp.terminate(nil)}.keyboardShortcut("q")}
-                else {Button("取消"){data.cancelPrivacy()}.keyboardShortcut(.cancelAction)}
+            languagePicker
+                if data.allowed.isEmpty {Button(tr("退出")){NSApp.terminate(nil)}.keyboardShortcut("q")}
+                else {Button(tr("取消")){data.cancelPrivacy()}.keyboardShortcut(.cancelAction)}
             }.buttonStyle(.plain).padding(.horizontal,20).padding(.vertical,14).background(ink.chrome)
             line
             ScrollView {
                 VStack(alignment:.leading,spacing:0){
-                    Text("允许余光查看哪些额度？").font(.system(size:19,weight:.semibold)).padding(.bottom,8)
-                    Text("只查询你选中的服务。请求发往对应服务商，余光不设中转服务器。更改授权后切为手动刷新，自动签到另行开启。")
+                    Text(tr("允许余光查看哪些额度？")).font(.system(size:19,weight:.semibold)).padding(.bottom,8)
+                    Text(tr("只查询你选中的服务。请求发往对应服务商，余光不设中转服务器。更改授权后切为手动刷新，自动签到另行开启。"))
                         .font(.system(size:13)).foregroundStyle(ink.muted).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
                     permissionSection("独立网页登录","在专用 Chrome 窗口自行登录。登录状态保存在本机，默认不连接日常浏览器。")
                     permission("chatgpt","ChatGPT","网页方案与限额")
@@ -1138,98 +1168,100 @@ private struct Panel: View {
                     line
                     permissionSection("本机数据","撤销授权不删除登录资料。清除会重置设置、昵称和提醒，并将余光登记的独立浏览器资料移入废纸篓。不删除日常 Chrome、CLI 凭据或官网账号。")
                     if data.hasWindows {
-                        Button("关闭余光的独立窗口"){for item in data.accounts where data.opened(item){data.closeAccount(item)}}.disabled(!data.canEdit)
+                        Button(tr("关闭余光的独立窗口")){for item in data.accounts where data.opened(item){data.closeAccount(item)}}.disabled(!data.canEdit)
                     } else if data.confirmReset {
-                        Text("确认清除所有本地账号与授权？如需永久删除，请自行清空废纸篓。" ).foregroundStyle(ink.warning).fixedSize(horizontal:false,vertical:true).padding(.vertical,8)
-                        HStack{Button("保留数据"){data.confirmReset=false};Button("确认清除",role:.destructive){data.clearPrivateData()}.disabled(!data.canEdit)}
-                    } else {Button("清除本地账号与设置…",role:.destructive){data.confirmReset=true}.disabled(!data.canEdit)}
+                        Text(tr("确认清除所有本地账号与授权？如需永久删除，请自行清空废纸篓。" )).foregroundStyle(ink.warning).fixedSize(horizontal:false,vertical:true).padding(.vertical,8)
+                        HStack{Button(tr("保留数据")){data.confirmReset=false};Button(tr("确认清除"),role:.destructive){data.clearPrivateData()}.disabled(!data.canEdit)}
+                    } else {Button(tr("清除本地账号与设置…"),role:.destructive){data.confirmReset=true}.disabled(!data.canEdit)}
                 }.padding(.horizontal,20).padding(.vertical,18)
             }
             line
             HStack{
-                Text(!data.canEdit ? "等待正在运行的检查结束" : data.notice.isEmpty ? (count==0 ? "尚未选择来源" : "已选 \(count) 项 · 随时可撤销") : data.notice)
+                Text(tr(!data.canEdit ? "等待正在运行的检查结束" : data.notice.isEmpty ? (count==0 ? "尚未选择来源" : "已选 \(count) 项 · 随时可撤销") : data.notice))
                     .font(.system(size:12)).foregroundStyle(ink.muted).fixedSize(horizontal:false,vertical:true)
                 Spacer()
-                Button(count==0 && !data.allowed.isEmpty ? "撤销全部授权" : "允许所选来源"){data.applyPrivacy()}
+                Button(tr(count==0 && !data.allowed.isEmpty ? "撤销全部授权" : "允许所选来源")){data.applyPrivacy()}
                     .buttonStyle(.borderedProminent).disabled(!data.canEdit || (count==0 && data.allowed.isEmpty) || data.confirmReset)
             }.padding(.horizontal,20).padding(.vertical,12).background(ink.chrome)
         }.frame(width:448,height:panelHeight).foregroundStyle(ink.primary).background(ink.surface).tint(ink.teal)
     }
     var body:some View {
-        if data.editingPrivacy {privacyPanel} else {dashboard}
+        Group {
+            if data.editingPrivacy {privacyPanel} else {dashboard}
+        }.environment(\.locale, Locale(identifier: data.language.rawValue))
     }
     private var dashboard:some View {
         VStack(spacing:0){
             VStack(spacing:10){
                 topBar
-                Picker("类别",selection:$data.scope){ForEach(Scope.allCases){s in Text(s.rawValue).tag(s)}}.labelsHidden().pickerStyle(.segmented).tint(ink.selection).controlSize(.regular).onChange(of:data.scope){_,_ in data.expanded=false;if data.scope == .rewards {if data.googlePanel {data.showGoogle()} else {data.ensureRewards()}}}
+                Picker(tr("类别"),selection:$data.scope){ForEach(Scope.allCases){s in Text(tr(s.rawValue)).tag(s)}}.labelsHidden().pickerStyle(.segmented).tint(ink.selection).controlSize(data.language == .english ? .small : .regular).onChange(of:data.scope){_,_ in data.expanded=false;if data.scope == .rewards {if data.googlePanel {data.showGoogle()} else {data.ensureRewards()}}}
             }.padding(.top,12).padding(.horizontal,18).padding(.bottom,12).background(ink.chrome)
             line
-            if showGuide {LevelGuide(ink:ink).padding(.horizontal,18).padding(.vertical,8);line}
+            if showGuide {LevelGuide(language:data.language,ink:ink).padding(.horizontal,18).padding(.vertical,8);line}
             ScrollViewReader { reader in
                 ScrollView(.vertical){
                     VStack(spacing:0){
                         Color.clear.frame(height:1).id("top")
                         if data.scope == .all && data.enabled.allSatisfy({$0.id=="googleBenefits"}) {
                             VStack(spacing:12){
-                                Text("已选择权益或签到来源").font(.headline)
-                                Text("额度与活动分开检查，请到「领取」核对。")
+                                Text(tr("已选择权益或签到来源")).font(.headline)
+                                Text(tr("额度与活动分开检查，请到「领取」核对。"))
                                     .font(.callout).foregroundStyle(ink.muted)
-                                Button("查看权益与活动"){data.scope = .rewards}.buttonStyle(.borderedProminent)
-                                Button("添加额度来源"){data.privacy()}.buttonStyle(.plain).foregroundStyle(ink.teal)
+                                Button(tr("查看权益与活动")){data.scope = .rewards}.buttonStyle(.borderedProminent)
+                                Button(tr("添加额度来源")){data.privacy()}.buttonStyle(.plain).foregroundStyle(ink.teal)
                             }.padding(.vertical,28)
                         } else if manualStart {startPanel}
                         else if data.scope == .rewards {
-                            Picker("领取方式",selection:$data.googlePanel){Text("Google 权益").tag(true);Text("签到与活动").tag(false)}
+                            Picker(tr("领取方式"),selection:$data.googlePanel){Text(tr("Google 权益")).tag(true);Text(tr("签到与活动")).tag(false)}
                                 .labelsHidden().pickerStyle(.segmented).controlSize(.small).padding(.top,10)
                                 .onChange(of:data.googlePanel){_,google in if google {data.showGoogle()}else{data.ensureRewards()}}
                             if data.googlePanel {googleView} else {rewardsView}
                         } else if data.scope == .sources {
                             HStack {
-                                Button {data.privacy()} label:{Label("隐私与来源",systemImage:"lock.shield")}.buttonStyle(.plain).foregroundStyle(ink.teal)
+                                Button {data.privacy()} label:{Label(tr("隐私与来源"),systemImage:"lock.shield")}.buttonStyle(.plain).foregroundStyle(ink.teal)
                                 Spacer()
-                                Text("读到额度 \(data.active.count) 项").font(.system(size:12)).monospacedDigit()
+                                Text(tr("读到额度 \(data.active.count) 项")).font(.system(size:12)).monospacedDigit()
                             }.padding(.vertical,11).foregroundStyle(ink.muted)
                             line
                             if data.hasGroup("google") || data.hasGroup("openai") {
                                 if data.hasGroup("google"){accountsSection("google");line};if data.hasGroup("openai"){accountsSection("openai");line}
-                                Text("每组只刷新选中账号。添加后在独立 Chrome 登录官网，再点核对。登录资料仅保存在本机。")
+                                Text(tr("每组只刷新选中账号。添加后在独立 Chrome 登录官网，再点核对。登录资料仅保存在本机。"))
                                     .font(.caption).foregroundStyle(ink.muted).fixedSize(horizontal:false,vertical:true).padding(.vertical,8);line
                             }
                             ForEach(data.catalog){s in connection(s);line}
-                            Text("识别到客户端只代表本机装有该应用。请在这里打开的网页中登录，再点该行的刷新。不同入口不合计。")
+                            Text(tr("识别到客户端只代表本机装有该应用。请在这里打开的网页中登录，再点该行的刷新。不同入口不合计。"))
                                 .font(.system(size:12)).foregroundStyle(ink.muted).padding(.vertical,12)
                         } else {
                         if data.scope == .api {
                             if data.selected.contains(where:{$0.grant}) {
                                 HStack{
-                                    Text("API 赠金与抵扣").font(.system(size:12,weight:.semibold))
-                                    Spacer();Text("剩余 / 获赠").font(.system(size:11.5))
+                                    Text(tr("API 赠金与抵扣")).font(.system(size:12,weight:.semibold))
+                                    Spacer();Text(tr("剩余 / 获赠")).font(.system(size:11.5))
                                 }.foregroundStyle(ink.muted).padding(.top,11)
                                 ForEach(data.selected.filter{$0.grant}){s in
                                     accountRow(s.id=="geminiAPI" ? "google" : "openai")
                                     if let r=data.reports[s.id],r.useful {section(s,r)} else {connection(s)}
                                     if s.id=="geminiAPI" {
                                         HStack(spacing:5){
-                                            Text(data.reports[s.id]?.eligible.map{"AI Studio 可抵扣 "+$0+" · 不叠加"} ?? "AI Studio 抵扣额未核实").font(.system(size:11.5)).foregroundStyle(ink.muted)
+                                            Text(tr(data.reports[s.id]?.eligible.map{"AI Studio 可抵扣 "+$0+" · 不叠加"} ?? "AI Studio 抵扣额未核实")).font(.system(size:11.5)).foregroundStyle(ink.muted)
                                             Spacer(minLength:2)
-                                            Button("查权益"){data.googlePanel=true;data.scope = .rewards}.controlSize(.small)
+                                            Button(tr("查权益")){data.googlePanel=true;data.scope = .rewards}.controlSize(.small)
                                         }.padding(.bottom,8)
                                     } else if s.id=="openaiAPI" {
                                         if let r=data.reports[s.id],!r.useful {netBalance(r).padding(.bottom,6)}
-                                        HStack{Text(data.reports[s.id]?.allowance.map{"订阅已关联 · 每月 "+$0} ?? "订阅月赠待核对").font(.system(size:11.5)).foregroundStyle(ink.muted);Spacer();Button("查订阅 ↗"){data.portal("openaiPlan")}.controlSize(.small)}.padding(.bottom,8)
+                                        HStack{Text(tr(data.reports[s.id]?.allowance.map{"订阅已关联 · 每月 "+$0} ?? "订阅月赠待核对")).font(.system(size:11.5)).foregroundStyle(ink.muted);Spacer();Button(tr("查订阅 ↗")){data.portal("openaiPlan")}.controlSize(.small)}.padding(.bottom,8)
                                     }
                                     line
                                 }
                             } else {
-                                HStack{Text("读取订阅赠金需要 Chrome").font(.system(size:12));Spacer();Button("选择来源"){data.privacy()}.controlSize(.small)}.padding(.vertical,12);line
+                                HStack{Text(tr("读取订阅赠金需要 Chrome")).font(.system(size:12));Spacer();Button(tr("选择来源")){data.privacy()}.controlSize(.small)}.padding(.vertical,12);line
                             }
-                            if data.allowed.contains("deepseek"){Text("账户余额").font(.system(size:12,weight:.semibold)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.top,12)}
+                            if data.allowed.contains("deepseek"){Text(tr("账户余额")).font(.system(size:12,weight:.semibold)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.top,12)}
                             ForEach(data.selected.filter{!$0.grant}){s in
                                 if let r=data.reports[s.id],r.useful {section(s,r)} else {connection(s)}
                                 line
                             }
-                            if data.allowed.contains("geminiAPI") {Text("Google 赠金由多项云服务共用。订阅面额不是可用余额。")
+                            if data.allowed.contains("geminiAPI") {Text(tr("Google 赠金由多项云服务共用。订阅面额不是可用余额。"))
                                 .font(.system(size:11.5)).foregroundStyle(ink.muted).fixedSize(horizontal:false,vertical:true).frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,11)}
                         } else {
                         if data.scope == .web && data.web {if data.hasGroup("google"){accountRow("google")};if data.hasGroup("openai"){accountRow("openai")};line}
@@ -1237,17 +1269,17 @@ private struct Panel: View {
                             if let r=data.reports[s.id]{section(s,r);line}
                         }
                         if data.selected.isEmpty {
-                            VStack(spacing:12){Text("此分类暂无授权来源").font(.headline);Button("选择来源"){data.privacy()}}.padding(.top,40)
+                            VStack(spacing:12){Text(tr("此分类暂无授权来源")).font(.headline);Button(tr("选择来源")){data.privacy()}}.padding(.top,40)
                         } else if !data.pending.isEmpty {
                             let show=data.expanded || data.scope != .all || data.active.isEmpty
                             if data.scope == .all && !data.active.isEmpty {
                                 Button {data.expanded.toggle();if data.expanded {DispatchQueue.main.async{reader.scrollTo("pending",anchor:.top)}}} label:{
-                                    HStack(spacing:8){Image(systemName:show ? "chevron.down" : "chevron.right").font(.system(size:11,weight:.semibold));Text("其他来源 (\(data.pending.count))").font(.system(size:13,weight:.medium));Spacer();Text(show ? "收起" : "查看连接状态").font(.system(size:12))}.contentShape(Rectangle()).frame(height:40)
+                                    HStack(spacing:8){Image(systemName:show ? "chevron.down" : "chevron.right").font(.system(size:11,weight:.semibold));Text(tr("其他来源 (\(data.pending.count))")).font(.system(size:13,weight:.medium));Spacer();Text(tr(show ? "收起" : "查看连接状态")).font(.system(size:12))}.contentShape(Rectangle()).frame(height:40)
                                 }.buttonStyle(.plain).foregroundStyle(ink.muted).id("pending")
                             }
                             if show { ForEach(data.pending){s in problem(s);line} }
                         }
-                        if data.scope == .web && data.web {Text("仅显示网页提供的用量或限额提示。没有提示不代表仍有生成次数。").font(.system(size:12)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,12)}
+                        if data.scope == .web && data.web {Text(tr("仅显示网页提供的用量或限额提示。没有提示不代表仍有生成次数。")).font(.system(size:12)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,12)}
                         }
                         }
                     }.padding(.horizontal,18)
@@ -1255,16 +1287,16 @@ private struct Panel: View {
             }
             line
             HStack(spacing:6){
-                if !data.notice.isEmpty {Text(data.notice).lineLimit(1).minimumScaleFactor(0.8);Spacer()}
+                if !data.notice.isEmpty {Text(tr(data.notice)).lineLimit(1).minimumScaleFactor(0.8);Spacer()}
                 else if data.scope == .rewards && data.googlePanel {
-                    Text(googleBusy ? "正在核对权益…" : (data.reports["googleBenefits"].map{verifiedAt($0)} ?? "未读取"));Spacer()
-                    Text(data.web && data.auto ? "权益 / 账单 15 分钟" : "未自动检查")
+                    Text(tr(googleBusy ? "正在核对权益…" : (data.reports["googleBenefits"].map{verifiedAt($0)} ?? "未读取")));Spacer()
+                    Text(tr(data.web && data.auto ? "权益 / 账单 15 分钟" : "未自动检查"))
                 } else if data.scope == .rewards {
-                    Text(!data.rewardRunning.isEmpty ? "正在检查活动…" : (data.latestReward.map {"活动检查于 "+stamp($0,"HH:mm:ss")} ?? "暂无数据")).monospacedDigit();Spacer()
-                    Text(!data.auto ? "手动 · 暂停自动领取" : data.web ? "每 5 分钟 · 网页 15 分钟" : "每 5 分钟").help("自动开关开启后按各自的下次检查时间运行")
+                    Text(tr(!data.rewardRunning.isEmpty ? "正在检查活动…" : (data.latestReward.map {"活动检查于 "+stamp($0,"HH:mm:ss")} ?? "暂无数据"))).monospacedDigit();Spacer()
+                    Text(tr(!data.auto ? "手动 · 暂停自动领取" : data.web ? "每 5 分钟 · 网页 15 分钟" : "每 5 分钟")).help(tr("自动开关开启后按各自的下次检查时间运行"))
                 } else {
-                    Text(data.running.isEmpty ? (data.latest.map {"检查于 "+stamp($0,"HH:mm:ss")} ?? (data.auto ? "暂无数据" : "等待刷新")) : "正在刷新…").monospacedDigit();Spacer()
-                    Text(!data.auto ? "手动刷新" : data.web ? "每 5 分钟 · 网页 15 分钟" : "每 5 分钟").help("打开菜单时按需更新；未登录的来源降低检查频率")
+                    Text(tr(data.running.isEmpty ? (data.latest.map {"检查于 "+stamp($0,"HH:mm:ss")} ?? (data.auto ? "暂无数据" : "等待刷新")) : "正在刷新…")).monospacedDigit();Spacer()
+                    Text(tr(!data.auto ? "手动刷新" : data.web ? "每 5 分钟 · 网页 15 分钟" : "每 5 分钟")).help(tr("打开菜单时按需更新；未登录的来源降低检查频率"))
                 }
             }.font(.system(size:11.5)).foregroundStyle(ink.muted).padding(.horizontal,18).frame(height:34).background(ink.chrome)
         }.frame(width:448,height:visibleHeight).foregroundStyle(ink.primary).background(ink.surface).tint(ink.teal)
@@ -1275,52 +1307,52 @@ private struct Panel: View {
             HStack(spacing:6){
                 Text(s.name).font(.system(size:15,weight:.semibold)).foregroundStyle(ink.heading).fixedSize()
                 if data.scope == .all {
-                    Text(s.scope.rawValue).font(.system(size:11,weight:.medium)).foregroundStyle(ink.muted).padding(.horizontal,5).padding(.vertical,2).background(ink.chrome,in:RoundedRectangle(cornerRadius:4)).fixedSize()
+                    Text(tr(s.scope.rawValue)).font(.system(size:11,weight:.medium)).foregroundStyle(ink.muted).padding(.horizontal,5).padding(.vertical,2).background(ink.chrome,in:RoundedRectangle(cornerRadius:4)).fixedSize()
                 }
                 Spacer(minLength:2)
-                if old { Text(r.previousWindow==true ? "上次核对" : s.grant && r.stale==true ? "账单快照" : "旧数据").font(.system(size:11.5)).foregroundStyle(ink.warning) }
-                else if let sub=r.sub,!sub.isEmpty {Text(sub).font(.system(size:11.5)).foregroundStyle(ink.muted).lineLimit(1).truncationMode(.middle).help(sub)}
+                if old { Text(tr(r.previousWindow==true ? "上次核对" : s.grant && r.stale==true ? "账单快照" : "旧数据")).font(.system(size:11.5)).foregroundStyle(ink.warning) }
+                else if let sub=r.sub,!sub.isEmpty {Text(tr(sub)).font(.system(size:11.5)).foregroundStyle(ink.muted).lineLimit(1).truncationMode(.middle).help(tr(sub))}
                 Rectangle().fill(ink.rule).frame(width:1,height:10).accessibilityHidden(true)
                 Text(stamp(r.date)).monospacedDigit().font(.system(size:11)).foregroundStyle(ink.muted).fixedSize()
                 if s.grant && data.scope == .api {
-                    Button {data.refresh(force:true,one:s.id)} label:{Image(systemName:"arrow.clockwise").font(.system(size:12)).frame(width:20,height:20).contentShape(Rectangle())}.buttonStyle(.plain).disabled(data.running.contains(s.id)).foregroundStyle(ink.teal).help("刷新月赠金")
+                    Button {data.refresh(force:true,one:s.id)} label:{Image(systemName:"arrow.clockwise").font(.system(size:12)).frame(width:20,height:20).contentShape(Rectangle())}.buttonStyle(.plain).disabled(data.running.contains(s.id)).foregroundStyle(ink.teal).help(tr("刷新月赠金"))
                 }
-                if s.url != nil { Button{data.open(s)}label:{Image(systemName:"arrow.up.right").font(.system(size:11,weight:.medium)).frame(width:18,height:20).contentShape(Rectangle())}.buttonStyle(.plain).foregroundStyle(ink.teal).help("打开 \(s.name) 网页").accessibilityLabel("打开 \(s.name) 网页") }
-            }.frame(minHeight:20).help(s.origin+" · 读取于 "+stamp(r.date,"MM/dd HH:mm:ss"))
+                if s.url != nil { Button{data.open(s)}label:{Image(systemName:"arrow.up.right").font(.system(size:11,weight:.medium)).frame(width:18,height:20).contentShape(Rectangle())}.buttonStyle(.plain).foregroundStyle(ink.teal).help(data.language == .english ? "Open \(s.name) website" : "打开 \(s.name) 网页").accessibilityLabel(data.language == .english ? "Open \(s.name) website" : "打开 \(s.name) 网页") }
+            }.frame(minHeight:20).help(tr(s.origin)+" · "+tr("读取于 "+stamp(r.date,"MM/dd HH:mm:ss")))
             if s.id=="openaiAPI" {netBalance(r)}
-            if r.previousWindow==true {Text("切换了 Chrome 窗口，点刷新重新核对").font(.system(size:11.5)).foregroundStyle(ink.warning)}
+            if r.previousWindow==true {Text(tr("切换了 Chrome 窗口，点刷新重新核对")).font(.system(size:11.5)).foregroundStyle(ink.warning)}
             if let rows=r.rows {
                 if s.grant {
                     ForEach(rows.indices,id:\.self){i in
                         if rows[i].unavailable==true {
-                            HStack {Text(rows[i].label);Text("已停用").font(.system(size:11)).foregroundStyle(ink.muted);Spacer();Text(rows[i].display).monospacedDigit()}.font(.system(size:12.5)).foregroundStyle(ink.muted)
+                            HStack {Text(tr(rows[i].label));Text(tr("已停用")).font(.system(size:11)).foregroundStyle(ink.muted);Spacer();Text(tr(rows[i].display)).monospacedDigit()}.font(.system(size:12.5)).foregroundStyle(ink.muted)
                         } else {grantLine(rows[i],old:old)}
                     }
                 } else if s.id=="deepseek" {
                     HStack(spacing:22){ForEach(rows.indices,id:\.self){i in
-                        HStack(alignment:.firstTextBaseline,spacing:6){Text(rows[i].label).foregroundStyle(ink.muted).font(.system(size:12));Text(rows[i].display).font(.system(size:16,weight:.semibold)).monospacedDigit().foregroundStyle(old ? ink.muted : rows[i].negative==true ? ink.tone(.critical) : ink.primary)}
+                        HStack(alignment:.firstTextBaseline,spacing:6){Text(tr(rows[i].label)).foregroundStyle(ink.muted).font(.system(size:12));Text(tr(rows[i].display)).font(.system(size:16,weight:.semibold)).monospacedDigit().foregroundStyle(old ? ink.muted : rows[i].negative==true ? ink.tone(.critical) : ink.primary)}
                     }}
-                } else {ForEach(rows.indices,id:\.self){i in QuotaLine(row:rows[i],now:data.now,old:old,ink:ink)}}
+                } else {ForEach(rows.indices,id:\.self){i in QuotaLine(language:data.language,row:rows[i],now:data.now,old:old,ink:ink)}}
             }
             if let parts=r.parts, !parts.isEmpty {usageParts(parts)}
             if s.id=="chatgpt", data.scope == .all, data.reports["codex"]?.useful == true {
-                Text("仅同账号与 Codex 共享；不同账号请分开看。")
+                Text(tr("仅同账号与 Codex 共享；不同账号请分开看。"))
                     .font(.system(size:11.5)).foregroundStyle(ink.muted)
             }
             if s.id=="grok", data.scope == .all, r.rows?.first?.label=="每周共享额度", data.reports["grokWeb"]?.useful == true {
-                Text("同一账号的网页和 CLI 共用周额度，不相加。")
+                Text(tr("同一账号的网页和 CLI 共用周额度，不相加。"))
                     .font(.system(size:11.5)).foregroundStyle(ink.muted)
             }
-            if let note=r.note,!note.isEmpty {Text(note).font(.system(size:12)).foregroundStyle(ink.warning)}
+            if let note=r.note,!note.isEmpty {Text(tr(note)).font(.system(size:12)).foregroundStyle(ink.warning)}
         }.padding(.vertical,11)
     }
     private func netBalance(_ r:Report)->some View {
         HStack(spacing:8){
-            Text("API 净余额").font(.system(size:12.5,weight:.medium))
+            Text(tr("API 净余额")).font(.system(size:12.5,weight:.medium))
             Spacer()
-            Text(r.net ?? "待核实").monospacedDigit().font(.system(size:r.net==nil ? 12.5 : 17,weight:.semibold))
+            Text(tr(r.net ?? "待核实")).monospacedDigit().font(.system(size:r.net==nil ? 12.5 : 17,weight:.semibold))
                 .foregroundStyle(r.previousWindow==true || r.stale==true || r.net==nil || data.now.timeIntervalSince(r.date)>975 ? ink.muted : r.net?.hasPrefix("-")==true ? ink.tone(.critical) : ink.primary)
-            Button{data.portal("overview")}label:{Image(systemName:"arrow.up.right").frame(width:18,height:18)}.buttonStyle(.plain).foregroundStyle(ink.teal).help("查看 Billing Overview · 不含礼品卡钱包")
+            Button{data.portal("overview")}label:{Image(systemName:"arrow.up.right").frame(width:18,height:18)}.buttonStyle(.plain).foregroundStyle(ink.teal).help(tr("查看 Billing Overview · 不含礼品卡钱包"))
         }
     }
     private func grantLine(_ row:Metric,old:Bool)->some View {
@@ -1330,16 +1362,16 @@ private struct Panel: View {
         let color=ink.tone(level)
         return VStack(alignment:.leading,spacing:6){
             HStack(alignment:.firstTextBaseline){
-                Text(row.label).font(.system(size:12.5))
+                Text(tr(row.label)).font(.system(size:12.5))
                 if let n,!blocked {
                     let state=old ? "旧数据" : (n==0 ? "已用完" : level?.label ?? "待核实")
                     HStack(spacing:3){
                         if level == .critical {Image(systemName:n==0 ? "minus.circle.fill" : "exclamationmark.triangle.fill").font(.system(size:10))}
                         Text(Level.percentText(n)).monospacedDigit().font(.system(size:12,weight:.semibold))
-                    }.foregroundStyle(color).fixedSize().help(state).accessibilityElement(children:.ignore).accessibilityLabel(state+"，剩余"+Level.percentText(n))
+                    }.foregroundStyle(color).fixedSize().help(tr(state)).accessibilityElement(children:.ignore).accessibilityLabel(tr(state)+(data.language == .english ? ", left " : "，剩余")+Level.percentText(n))
                 }
                 Spacer(minLength:2)
-                if expired { Text("待核对").foregroundStyle(ink.muted) }
+                if expired { Text(tr("待核对")).foregroundStyle(ink.muted) }
                 else {
                     HStack(alignment:.firstTextBaseline,spacing:5){
                         Text(row.amountLeft ?? "—").font(.system(size:17,weight:.semibold)).foregroundStyle(color)
@@ -1350,23 +1382,23 @@ private struct Panel: View {
             if n != nil && !blocked {LevelBar(percent:n,level:level,ink:ink)}
             if data.scope == .api && !expired {
                 HStack{
-                    if row.unavailable == true, let status=row.grantStatus {Text(status)}
-                    else if let spent=row.spent {Text((row.label.contains("共享") ? "已抵扣 " : "已用 ")+spent)}
+                    if row.unavailable == true, let status=row.grantStatus {Text(tr(status))}
+                    else if let spent=row.spent {Text(tr((row.label.contains("共享") ? "已抵扣 " : "已用 ")+spent))}
                     Spacer()
-                    if let end=row.endDate { Text(end.replacingOccurrences(of:"-",with:"/")+" 到期") }
+                    if let end=row.endDate { Text(tr(end.replacingOccurrences(of:"-",with:"/")+" 到期")) }
                 }.font(.system(size:11.5)).monospacedDigit().foregroundStyle(ink.muted)
             }
-        }.help(row.startDate.map{"发放日期："+$0} ?? "按账单中已发放的赠金显示")
+        }.help(tr(row.startDate.map{"发放日期："+$0} ?? "按账单中已发放的赠金显示"))
     }
     private func usageParts(_ parts:[Metric])->some View {
         VStack(alignment:.leading,spacing:5){
-            Text("已用明细 · 占本周总额度").font(.system(size:11.5,weight:.medium)).foregroundStyle(ink.muted)
+            Text(tr("已用明细 · 占本周总额度")).font(.system(size:11.5,weight:.medium)).foregroundStyle(ink.muted)
             LazyVGrid(columns:[GridItem(.flexible(),spacing:26),GridItem(.flexible())],spacing:4){
                 ForEach(parts.indices,id:\.self){i in
                     HStack(spacing:4){
-                        Text(parts[i].label).foregroundStyle(ink.muted)
+                        Text(tr(parts[i].label)).foregroundStyle(ink.muted)
                         Spacer(minLength:2)
-                        Text(parts[i].display).monospacedDigit().fontWeight(.semibold)
+                        Text(tr(parts[i].display)).monospacedDigit().fontWeight(.semibold)
                     }.font(.system(size:12)).accessibilityElement(children:.combine)
                 }
             }
@@ -1391,31 +1423,31 @@ private struct Panel: View {
             VStack(alignment:.leading,spacing:4){
                 HStack(spacing:6){
                     Text(s.name).font(.system(size:13.5,weight:.semibold)).fixedSize()
-                    Text(s.scope.rawValue).font(.system(size:11.5)).foregroundStyle(ink.muted)
-                    if s.id=="openaiAPI" {Text("Platform 赠金").font(.system(size:11.5)).foregroundStyle(ink.muted)}
-                    if isApp { Text("已发现应用").font(.system(size:11.5)).foregroundStyle(ink.teal).help(detected) }
+                    Text(tr(s.scope.rawValue)).font(.system(size:11.5)).foregroundStyle(ink.muted)
+                    if s.id=="openaiAPI" {Text(tr("Platform 赠金")).font(.system(size:11.5)).foregroundStyle(ink.muted)}
+                    if isApp { Text(tr("已发现应用")).font(.system(size:11.5)).foregroundStyle(ink.teal).help(detected) }
                 }
-                Text(loading ? "正在检查…" : detail).font(.system(size:12)).foregroundStyle(ink.muted).lineLimit(2).fixedSize(horizontal:false,vertical:true)
-            }.help([s.origin,detected].filter{!$0.isEmpty}.joined(separator:" · "))
+                Text(tr(loading ? "正在检查…" : detail)).font(.system(size:12)).foregroundStyle(ink.muted).lineLimit(2).fixedSize(horizontal:false,vertical:true)
+            }.help([tr(s.origin),detected].filter{!$0.isEmpty}.joined(separator:" · "))
             Spacer(minLength:2)
             if s.url != nil || (s.command != nil && !ready) {
                 let action=s.url != nil ? (s.browser && state.contains("登录") ? "去登录" : "打开网页") : "复制登录命令"
-                Button(action){data.open(s)}.controlSize(.small).help(s.command ?? s.url ?? "").accessibilityLabel(s.name+" · "+action)
+                Button(tr(action)){data.open(s)}.controlSize(.small).help(s.command ?? s.url ?? "").accessibilityLabel(tr(s.name)+" · "+tr(action))
             }
             if loading {ProgressView().controlSize(.small).frame(width:23)}
-            else {Button{data.refresh(force:true,one:s.id)}label:{Image(systemName:"arrow.clockwise").font(.system(size:13)).frame(width:23,height:27).contentShape(Rectangle())}.buttonStyle(.plain).foregroundStyle(ink.teal).help("单独刷新 "+s.name).accessibilityLabel("刷新 "+s.name+" "+s.scope.rawValue)}
+            else {Button{data.refresh(force:true,one:s.id)}label:{Image(systemName:"arrow.clockwise").font(.system(size:13)).frame(width:23,height:27).contentShape(Rectangle())}.buttonStyle(.plain).foregroundStyle(ink.teal).help(tr("单独刷新 "+s.name)).accessibilityLabel(tr("刷新")+" "+s.name+" "+tr(s.scope.rawValue))}
         }.padding(.vertical,9)
     }
     private func problem(_ s:Source)->some View {
         let loading=data.running.contains(s.id), msg=data.reports[s.id]?.error ?? "等待刷新"
         return HStack(spacing:8){
             VStack(alignment:.leading,spacing:3){
-                HStack(spacing:6){Text(s.name).font(.system(size:13.5,weight:.medium));Text(s.scope.rawValue).font(.system(size:11.5)).foregroundStyle(ink.muted)}
-                Text(loading ? "检查中…" : msg).font(.system(size:12)).foregroundStyle(ink.muted)
-            }.help(s.origin)
+                HStack(spacing:6){Text(s.name).font(.system(size:13.5,weight:.medium));Text(tr(s.scope.rawValue)).font(.system(size:11.5)).foregroundStyle(ink.muted)}
+                Text(tr(loading ? "检查中…" : msg)).font(.system(size:12)).foregroundStyle(ink.muted)
+            }.help(tr(s.origin))
             Spacer()
             if !loading && (s.url != nil || s.command != nil){
-                Button(s.url != nil ? "打开网页" : "复制登录命令"){data.open(s)}.controlSize(.small).help(s.command ?? s.url ?? "")
+                Button(tr(s.url != nil ? "打开网页" : "复制登录命令")){data.open(s)}.controlSize(.small).help(s.command ?? s.url ?? "")
             }
         }.padding(.vertical,9)
     }
@@ -1429,8 +1461,14 @@ private struct Panel: View {
         NSApp.setActivationPolicy(.accessory)
         item=NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength);item.autosaveName="AIQuotaMenuStatus"
         guard let b=item.button else {NSApp.terminate(nil);return}
-        b.image=NSImage(systemSymbolName:"gauge.with.dots.needle.50percent",accessibilityDescription:"额度")
-        b.image?.isTemplate=true;b.imagePosition = .imageLeading;b.title=" AI";b.font = .systemFont(ofSize:12,weight:.semibold);b.toolTip="余光 · 查看 AI 剩余额度";b.setAccessibilityLabel("余光 · AI 额度")
+        b.image=NSImage(systemSymbolName:"gauge.with.dots.needle.50percent",accessibilityDescription:nil)
+        b.image?.isTemplate=true;b.imagePosition = .imageLeading;b.title=" AI";b.font = .systemFont(ofSize:12,weight:.semibold)
+        monitor.languageChanged = { [weak b] language in
+            b?.toolTip = language.text("余光 · 查看 AI 剩余额度")
+            b?.setAccessibilityLabel(language.text("余光 · AI 额度"))
+            b?.image?.accessibilityDescription = language.text("额度")
+        }
+        monitor.languageChanged?(monitor.language)
         b.target=self;b.action = #selector(toggle)
         let h=min(644,max(360,(NSScreen.main?.visibleFrame.height ?? 720)-52))
         popover.behavior = .transient;popover.animates=false;popover.delegate=self

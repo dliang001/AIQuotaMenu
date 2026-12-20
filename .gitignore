@@ -2,6 +2,7 @@
 /*
 !/.gitignore
 !/AIQuotaMenu.swift
+!/Language.swift
 !/Info.plist
 !/README.md
 !/accounts.mjs

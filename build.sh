@@ -12,7 +12,7 @@ node --check rewards.mjs
 node --check benefits.mjs
 node --check profiles.mjs
 cp accounts.mjs quota.mjs grants.mjs rewards.mjs benefits.mjs profiles.mjs "$APP/Contents/Resources/"
-xcrun swiftc -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macosx14.0" -O -framework SwiftUI -framework AppKit -framework ServiceManagement AIQuotaMenu.swift -o "$APP/Contents/MacOS/AIQuotaMenu"
+xcrun swiftc -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macosx14.0" -O -framework SwiftUI -framework AppKit -framework ServiceManagement AIQuotaMenu.swift Language.swift -o "$APP/Contents/MacOS/AIQuotaMenu"
 codesign -fs - --identifier app.aiquotamenu.desktop "$APP"
 codesign -v --strict "$APP"
 if [[ "${1:-}" == '--install' ]]; then

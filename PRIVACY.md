@@ -1,6 +1,8 @@
 # 余光 · 隐私与权限 / Privacy
 
-**适用版本 2.0 Beta 1 · macOS**
+**适用版本 2.0 Beta 2 · macOS**
+
+界面语言仅保存在本机。切换不提交授权、不发起额度查询或领取，不使用在线翻译。清除本地设置也会清除语言偏好。
 
 余光无自建账号系统、遥测或中转服务器。全新安装和从 1.x 升级均不默认查询。只授权需要的来源；更改授权后回到手动刷新。选择自动会定期访问相应来源，手动模式暂停新检查；已发出的请求可能完成。设置 → 隐私与来源可随时更改。已经运行的任务结束前不能保存变更。
 
@@ -18,5 +20,7 @@
 **报告问题**：只提供版本、系统、来源名称和去标识化的复现步骤。不要发送密码、令牌、Cookie、验证码、账号截图或调试记录。参见 [安全说明](SECURITY.md)。
 
 ## English
+
+The interface language is stored on this Mac and cleared with local settings. Switching never grants access, triggers quota checks or claims, or uses online translation.
 
 No app-operated backend, analytics or credential relay. A clean install or 1.x upgrade starts with no authorized sources. Choose sources explicitly; changes switch to manual refresh. Queries use official sites, local clients and their configured connections. DeepSeek and Kimi Code use existing local credentials for their respective providers. Browser sessions persist locally in separate Chrome profiles. Connecting to an existing local debugging session is optional and privileged; never expose that port or use your everyday profile. Desktop checks may launch the selected app with a temporary loopback debugging port. Claiming is a separate action, off by default. Pending requests can finish. Clear local profiles and preferences under Settings → Privacy & Sources after closing dedicated windows. Profiles move to Trash; empty it yourself after review. External credentials, cloud data, backups and user-created diagnostics are not deleted. Do not share sensitive screenshots or logs.

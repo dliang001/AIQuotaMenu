@@ -22,7 +22,7 @@ out="$PWD/build"
 stage=$(mktemp -d "${TMPDIR:?}/yuguang-package.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/src" "$stage/image" "$stage/private"
-cp AIQuotaMenu.swift Info.plist build.sh accounts.mjs quota.mjs grants.mjs rewards.mjs benefits.mjs profiles.mjs test.mjs "$stage/src/"
+cp AIQuotaMenu.swift Language.swift Info.plist build.sh accounts.mjs quota.mjs grants.mjs rewards.mjs benefits.mjs profiles.mjs test.mjs "$stage/src/"
 if [[ -n ${NODE_ARCHIVE:-} ]]; then
   cp "$NODE_ARCHIVE" "$stage/runtime.tar.gz"
 else
@@ -40,7 +40,7 @@ cp "$node" "$app/Contents/MacOS/node"
 cp "$stage/$base/LICENSE" "$app/Contents/Resources/Node-LICENSE.txt"
 cp PRIVACY.md "$app/Contents/Resources/PRIVACY.md"
 ln -s /Applications "$stage/image/Applications"
-name="Yuguang-2.0-beta1-$arch"
+name="Yuguang-2.0-beta2-$arch"
 if [[ "$mode" == --release ]]; then
   codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID" "$app"
   codesign --verify --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$app"

@@ -1,5 +1,10 @@
 # 变更记录 / Changelog
 
+## 2.0 Beta 2 · 简体中文 / English
+
+- 首次授权页和齿轮菜单可以即时切换语言。选择保存在本机，不重置账号、权限、刷新模式或已读取的额度。清除设置后恢复系统默认选择。
+- Switch languages from onboarding or the gear menu. Quota panels, settings, hints, accessibility labels and new notifications update without restarting. No online translation. Original provider content may still appear in its own language.
+
 ## 2.0 Beta 1 · 内测候选
 
 - 新装或从 1.x 升级默认无授权。来源、自动刷新、自动签到分开，旧自动授权不继承。请重新勾选所需服务，无需删除已登记的独立登录资料。
