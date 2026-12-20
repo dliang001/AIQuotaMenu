@@ -4,6 +4,7 @@ cd "$(dirname "$0")"
 APP="$PWD/build/AIQuotaMenu.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 plutil -lint Info.plist
+cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
 cp Info.plist "$APP/Contents/Info.plist"
 node --check accounts.mjs
 node --check quota.mjs

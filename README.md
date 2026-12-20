@@ -4,7 +4,9 @@
 
 [English](README.en.md) · [隐私与权限](PRIVACY.md) · [安全说明](SECURITY.md) · [更新记录](CHANGELOG.md)
 
-> 2.0 Beta 2 · 公开源码预览。当前没有已公证的公开安装包，未授予开源许可。测试镜像仅供本机验收，不应对外分发。其他用户需要自己的账号与订阅。
+> 2.0 Beta 2 · [GNU GPL 第 3 版（仅此版本）](LICENSE) · [参与贡献](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md)
+
+欢迎 Fork、修改和提交 PR。允许商业使用；分发受 GPL 约束的版本时须遵守许可证，分发二进制时须按其第 6 条提供相应源代码。第三方组件保留各自许可。当前没有已公证的官方安装包。其他用户需要自己的账号与订阅。
 
 ![余光功能示意，示例不含真实账号](preview.svg)
 
@@ -41,7 +43,7 @@ open build/AIQuotaMenu.app
 
 ### 打包（维护者）
 
-`./package.sh --local` 在构建机上获取固定版本 Node.js 官方归档，验证 SHA-256 和签名，把运行时与许可打入本机架构的 DMG。已下载的官方归档可用 `NODE_ARCHIVE` 指定。无需给内测者安装开发工具；网页登录仍需 Chrome。镜像名称带 `local-only` 即未公证，不要分发或绕过系统验证。
+`./package.sh --local` 在构建机上获取固定版本 Node.js 官方归档，验证 SHA-256 和签名，把运行时与许可打入本机架构的 DMG。已下载的官方归档可用 `NODE_ARCHIVE` 指定。无需给内测者安装开发工具；网页登录仍需 Chrome。镜像名称带 `local-only` 即未公证，不建议用作正式发行包，请勿绕过系统验证。
 
 正式打包 `./package.sh --release` 只接受开发者自行配置的 `DEVELOPER_ID` 签名身份和 `NOTARY_PROFILE` 钥匙串配置名，执行签名、公证、装订和系统验收；失败即停止。不上传到 GitHub，不提交证书或密钥。两种架构须分别构建与实测。
 

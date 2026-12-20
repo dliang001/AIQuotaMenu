@@ -2,7 +2,9 @@
 
 A macOS menu bar utility for AI quotas, billing credits and membership benefits. English and Simplified Chinese UI. [简体中文](README.md) · [Privacy](PRIVACY.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md)
 
-**2.0 Beta 2 — public source preview.** No notarized installer is available. An open-source licence has not been granted. Source builds require macOS 14+, Xcode Command Line Tools and Node.js 22+. No npm dependencies. The web features require Google Chrome in `/Applications`; other sources work without Chrome. Provider-specific CLIs and desktop apps are only needed for the sources you select.
+**2.0 Beta 2 — open source.** [GPL-3.0-only](LICENSE) · [Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md)
+
+Commercial use and forks are welcome. When conveying covered binaries, provide Corresponding Source as specified in section 6. Third-party components retain their own licences. No notarized official installer is available. Source builds require macOS 14+, Xcode Command Line Tools and Node.js 22+. No npm dependencies. The web features require Google Chrome in `/Applications`; other sources work without Chrome. Provider-specific CLIs and desktop apps are only needed for the sources you select.
 
 ```sh
 node --test test.mjs
@@ -27,4 +29,4 @@ open build/AIQuotaMenu.app
 | Claude / Grok / WorkBuddy / Kimi / MiniMax web | Optional existing local Chrome debugging connection. |
 | WorkBuddy, MiniMax Code, ZCode | Experimental desktop activity checks and separate opt-in actions. Not every real reward flow has been validated. |
 
-The local DMG workflow embeds a pinned, verified Node runtime and its licence. `./package.sh --local` is for developer QA only. Do not redistribute unnotarized images or bypass Apple security checks. `--release` requires a valid Developer ID Application identity and a Keychain profile for notarization. Release availability must be confirmed separately.
+The local DMG workflow embeds a pinned, verified Node runtime and its licence. `./package.sh --local` is for developer QA only. We recommend notarization for distribution. Do not bypass Apple security checks. `--release` requires a valid Developer ID Application identity and a Keychain profile for notarization. Release availability must be confirmed separately.

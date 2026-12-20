@@ -22,7 +22,7 @@ out="$PWD/build"
 stage=$(mktemp -d "${TMPDIR:?}/yuguang-package.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/src" "$stage/image" "$stage/private"
-cp AIQuotaMenu.swift Language.swift Info.plist build.sh accounts.mjs quota.mjs grants.mjs rewards.mjs benefits.mjs profiles.mjs test.mjs "$stage/src/"
+cp LICENSE AIQuotaMenu.swift Language.swift Info.plist build.sh accounts.mjs quota.mjs grants.mjs rewards.mjs benefits.mjs profiles.mjs test.mjs "$stage/src/"
 if [[ -n ${NODE_ARCHIVE:-} ]]; then
   cp "$NODE_ARCHIVE" "$stage/runtime.tar.gz"
 else
