@@ -1,16 +1,30 @@
 # 余光 · Yuguang
 
-**在 Mac 菜单栏查看 AI 剩余额度，分清订阅限额、API 赠金与会员权益。**
+[English](README.en.md) · [快速开始](#快速开始) · [支持平台](#支持平台) · [开发路线图](#开发路线图) · [更新记录](CHANGELOG.md)
 
-[English](README.en.md) · [隐私与权限](PRIVACY.md) · [安全说明](SECURITY.md) · [更新记录](CHANGELOG.md)
+![余光：在 Mac 菜单栏查看 AI 额度（示意数据）](docs/images/banner.png)
 
-> 2.0 Beta 2 · [GNU GPL 第 3 版（仅此版本）](LICENSE) · [参与贡献](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md)
+[![Yuguang CI](https://github.com/dliang001/AIQuotaMenu/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dliang001/AIQuotaMenu/actions/workflows/ci.yml) [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-0B4F4A)](https://support.apple.com/109033) [![GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-0B7064)](LICENSE) [![GitHub Stars](https://img.shields.io/github/stars/dliang001/AIQuotaMenu?style=flat&color=D9A02B)](https://github.com/dliang001/AIQuotaMenu/stargazers)
 
-欢迎 Fork、修改和提交 PR。允许商业使用；分发受 GPL 约束的版本时须遵守许可证，分发二进制时须按其第 6 条提供相应源代码。第三方组件保留各自许可。当前没有已公证的官方安装包。其他用户需要自己的账号与订阅。
+**在 Mac 菜单栏查看 AI 还剩多少额度、何时重置，以及哪些赠金即将到期。** 订阅限额、API 赠金和会员权益分开显示，同一份共享额度不会重复累加。
 
-![余光功能示意，示例不含真实账号](preview.svg)
+> **2.0 Beta 2 · 源码版**　尚无经过 Apple 公证的官方安装包。首次启动默认不查询任何来源；你可以只开启一个服务，手动刷新。无需注册余光账号，需使用自己的服务商账号。
 
-## 第一次使用
+## 快速开始
+
+准备 **macOS 14+、Xcode Command Line Tools、Node.js 22+**。在终端用 `xcode-select -p` 和 `node -v` 检查环境。无需 `npm install`。如需网页功能，请将 Google Chrome 安装在 `/Applications`。
+
+```sh
+git clone https://github.com/dliang001/AIQuotaMenu.git
+cd AIQuotaMenu
+node --test test.mjs && ./privacy-check.sh && ./build.sh && open build/AIQuotaMenu.app
+```
+
+成功后，点击屏幕顶部菜单栏的仪表图标，**不会出现独立的 Dock 主窗口**。想长期保留应用，可先退出余光，再运行 `./build.sh --install` 安装到 `~/Applications`。若检测到同名但标识符不同的应用，脚本会停止，不会覆盖。不要关闭 Gatekeeper。
+
+### 第一次查看额度
+
+例如只看 Codex：先在自己的 Mac 上登录官方 Codex CLI，在「隐私与来源」只勾选 Codex 并确认，按 **⌘R**，再打开 **Agent** 查看。无需登录 Chrome。
 
 **切换语言**：在首次授权页或菜单栏仪表图标 → 齿轮里选择「简体中文」或「English」。立即生效，重启保留。未选择时，系统首选语言为中文则显示简体中文，其他语言显示英文。切换不改变账号、授权和刷新模式，不翻译昵称、第三方网页或未识别的原始消息。
 
@@ -19,37 +33,54 @@
 3. 按 ⌘R 刷新获准的额度，或主动打开顶部「自动」。要签到，先在隐私页允许对应桌面客户端检查，再到「领取 → 签到与活动」单独打开自动领取；状态检查不等于同意代领。
 4. 齿轮 →「隐私与来源」可更改授权。取消所有勾选后点「撤销全部授权」，或在底部二次确认「清除本地账号与设置」。更改授权后切回手动。旧有授权不会从 v1 继承。
 
-| 功能 | 所需条件 | 限制 |
+## 界面预览
+
+下图用模拟数据在原生面板中渲染。同一行读的是**剩余量**，不是已用量。例如 8% 表示接近用尽；灰色旧读数不代表零。点击图片可放大。
+
+| 简体中文 | English |
+|:--:|:--:|
+| ![余光：Codex、Grok 与 Antigravity 的剩余额度示例](docs/images/agent-zh.png) | ![Yuguang showing sample remaining limits and reset times](docs/images/agent-en.png) |
+
+## 支持平台
+
+| 来源 | 可查看或操作 | 接入与边界 |
 |---|---|---|
-| ChatGPT、Gemini 网页 | Google Chrome，独立官网登录 | 页面未提供的数据不推算 |
-| OpenAI API、Gemini API、Google 权益 | 对应账单或权益页权限 | 共享额度不累加；权益不代为确认或付费 |
-| Codex、Antigravity、Grok、Claude Code | 分别安装并登录官方 CLI | Claude Code 仅检查登录 |
-| DeepSeek、Kimi Code | 分别授权使用本机已有凭据 | 无凭据不读取，详见隐私说明 |
-| Claude、Grok、Kimi、WorkBuddy、MiniMax 网页 | 高级选项：现有 Chrome 9222 和对应来源 | 仅在可信专用资料开启，不向外转发 |
-| WorkBuddy、MiniMax Code、ZCode 签到与活动 | 已登录的官方桌面客户端，运行前先退出 | 实验功能；不同版本与实际活动仍需验证 |
+| ChatGPT、Gemini 网页 | 方案、页面提供的额度与重置提示 | 独立 Chrome 登录；不推算未公开的生图或视频次数 |
+| Codex、Antigravity、Grok CLI | 各自用量窗口、重置时间；Codex 赠送的重置券 | 安装并登录相应 CLI；重置券不是 API 余额 |
+| Claude Code | 登录状态 | 不提供剩余额度 |
+| OpenAI API | 账单中的有效赠金、余额和到期日 | 单独授权账单页；订阅权益不代表已入账 |
+| Gemini API | Google Cloud 开发者月赠与 AI Studio 可用抵扣 | 两个视角可能共享余额，不相加 |
+| Google 会员权益 | Google One、开发者计划和 AI Studio 的权益与入口 | 去官网核实资格；打开链接不等于已领取 |
+| DeepSeek、Kimi Code | 官方返回的余额或用量 | 逐项授权使用本机已有凭据，见[隐私说明](PRIVACY.md) |
+| Claude、Grok、Kimi、WorkBuddy、MiniMax 网页 | 已登录网页可见的信息 | 高级选项：现有 Chrome 本机调试连接，仅限可信专用资料 |
+| WorkBuddy、MiniMax Code、ZCode | 签到、活动检查与可选领取 | 实验功能；先退出已登录的桌面客户端。并非所有活动都已实测 |
 
-## 构建与运行
+**没有数字？** 先确认对应来源已获授权、账号和账单组织正确，再到官网检查是否需要验证。不同地区、套餐和页面版本可能返回不同信息。未登录、未读到和余额为零是三种不同状态。
 
-需要 macOS 14 或更新版本、Xcode Command Line Tools、Node.js 22 或更新版本。没有 npm 依赖。
+## 开发路线图
 
-```sh
-node --test test.mjs
-./privacy-check.sh
-./build.sh
-open build/AIQuotaMenu.app
-```
+以下是计划方向，不是已发布功能或交付日期。
 
-安装到当前用户的 Applications 目录：先退出运行中的同名应用，再运行 `./build.sh --install`。构建使用 ad-hoc 签名，未公证。若已有相同名称但标识符不同的应用，安装脚本会停止，不覆盖旧版。
+- **安装**：完成 Developer ID 签名、公证和不同 Mac 架构的安装验证，再提供官方下载。
+- **多账号**：补充多个 Google 结算账号、跨资料切换和旧读数隔离的回归测试。
+- **活动**：逐项验证签到前后回执，区分已领取、资格不足和状态未知。
 
-### 打包（维护者）
+## 参与社区
 
-`./package.sh --local` 在构建机上获取固定版本 Node.js 官方归档，验证 SHA-256 和签名，把运行时与许可打入本机架构的 DMG。已下载的官方归档可用 `NODE_ARCHIVE` 指定。无需给内测者安装开发工具；网页登录仍需 Chrome。镜像名称带 `local-only` 即未公证，不建议用作正式发行包，请勿绕过系统验证。
+[讨论需求](https://github.com/dliang001/AIQuotaMenu/discussions) · [报告故障](https://github.com/dliang001/AIQuotaMenu/issues/new/choose) · [贡献指南](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md) · [私下报告漏洞](https://github.com/dliang001/AIQuotaMenu/security/advisories/new)
 
-正式打包 `./package.sh --release` 只接受开发者自行配置的 `DEVELOPER_ID` 签名身份和 `NOTARY_PROFILE` 钥匙串配置名，执行签名、公证、装订和系统验收；失败即停止。不上传到 GitHub，不提交证书或密钥。两种架构须分别构建与实测。
+欢迎 Fork 后提交 PR。请只用虚构数据复现问题，不要贴真实截图、账单、会话或密钥。外部工作流须经批准，合并前需通过敏感信息扫描和 macOS 构建测试。详见[安全说明](SECURITY.md)。
+
+**[GPL-3.0-only](LICENSE)**：允许商业使用。分发受 GPL 约束的二进制时，须按第 6 条提供相应源代码。第三方组件保留各自许可。
+
+## 进阶说明
+
+<details>
+<summary>隐私、额度分色、刷新策略、账号选择与各平台读取规则</summary>
 
 ## 数据与隐私
 
-- 本仓库仅含源代码、构建脚本、清单和合成测试数据。克隆不会获得任何服务的登录状态。测试不需要真实账号。
+- 示例图片及测试使用合成数据。克隆不会获得任何服务的登录状态。测试不需要真实账号。
 - 现有 Chrome 通过本机回环调试会话读取，手动添加的账号则使用独立管道。仅在信任的电脑和专用浏览器资料中启用，切勿公开调试端口、转发至其他设备或共享会话。可在隐私页分别关闭网页来源。
 - CLI 部分按需调用本机已安装和登录的客户端。部分余额适配器会在运行时读取本机对应服务的凭据，向该服务的官方域名请求用量。配置文件不得放在仓库内。
 - 额度查询与签到操作分开。自动签到需要逐项启用；涉及付费、绑定、条款或资格确认的权益需在官网处理。
@@ -57,7 +88,7 @@ open build/AIQuotaMenu.app
 
 ## 界面 · 余光 / 剩余额度分色
 
-- 面板标题试用「余光」，不更改应用路径、偏好域或仓库名。按展示的剩余百分比分四档：青绿 80–100%、蓝色 50–79%、琥珀 20–49%、红色低于 20%。数字与进度条同色；紧张和耗尽分别加警示标志，悬停或用旁白可读状态。明暗模式各自配色。
+- 按展示的剩余百分比分四档：青绿 80–100%、蓝色 50–79%、琥珀 20–49%、红色低于 20%。数字与进度条同色；紧张和耗尽分别加警示标志，悬停或用旁白可读状态。明暗模式各自配色。
 - 不同服务的百分比条等宽，不因缺少重置时间而伸长。赠金只对账单提供的剩余比例分色。快照及旧读数降为灰色；过期待核实不显示为零。已用明细、次数、点数和无总额的账户余额不套用比例。
 - 手动模式首次打开不自动查询。点「刷新额度」或按 ⌘R 查看；各平台登录状态不变。
 
@@ -106,3 +137,14 @@ open build/AIQuotaMenu.app
 - 本地开发者验收（勿分享输出）：`--verify-layout` 本次启动强制手动模式，避免验收时自动查询或签到，不改已保存的刷新偏好。仅在已授权且自动模式开启时才会在启动时读取账单；可用 `open -g ~/Applications/AIQuotaMenu.app --args --verify-grants`（先退出旧实例），不触发桌面签到检查。`node quota.mjs googleBenefits geminiAPI openaiAPI chatgpt` 检查只读来源。`benefits.mjs` 和 `profiles.mjs` 须与其他模块一起打包。
 
 独立运行命令行脚本时，必须显式指定来源或动作；命令行参数不继承图形界面的授权设置。不要在不可信电脑运行，勿发布输出。
+
+</details>
+
+<details>
+<summary>维护者打包与公证</summary>
+
+`./package.sh --local` 在构建机上获取固定版本 Node.js 官方归档，验证 SHA-256 和签名，把运行时与许可打入本机架构的 DMG。已下载的官方归档可用 `NODE_ARCHIVE` 指定。无需给内测者安装开发工具；网页登录仍需 Chrome。镜像名称带 `local-only` 即未公证，不建议用作正式发行包，请勿绕过系统验证。
+
+正式打包 `./package.sh --release` 只接受开发者自行配置的 `DEVELOPER_ID` 签名身份和 `NOTARY_PROFILE` 钥匙串配置名，执行签名、公证、装订和系统验收；失败即停止。不上传到 GitHub，不提交证书或密钥。两种架构须分别构建与实测。
+
+</details>
