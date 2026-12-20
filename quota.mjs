@@ -13,7 +13,7 @@ import {pathToFileURL} from 'node:url';
 const home=homedir();
 const bins=['.local/bin','.hermes/node/bin','.kimi-code/bin'].map(s=>join(home,s)).concat(['/opt/homebrew/bin','/usr/local/bin','/usr/bin','/bin','/usr/sbin','/sbin']);
 const env={PATH:bins.join(':'),HOME:home,LANG:'en_US.UTF-8',LC_ALL:'en_US.UTF-8',NO_COLOR:'1'};
-for(const k of ['USER','LOGNAME','TMPDIR','__CF_USER_TEXT_ENCODING','SSH_AUTH_SOCK']) if(process.env[k])env[k]=process.env[k];
+for(const k of ['USER','LOGNAME','TMPDIR','__CF_USER_TEXT_ENCODING']) if(process.env[k])env[k]=process.env[k];
 const children=new Set();
 const now=()=>Math.floor(Date.now()/1000);
 const fail=reason=>{throw new Error(reason)};
@@ -519,7 +519,7 @@ async function run(ids,isolated=null,emit=row=>console.log(JSON.stringify(row)))
  if(ids[0]==='open')throw Error('未知入口');
  const menu=ids[0]==='--menu';if(menu)ids.shift();
  const manual=ids[0]==='--align';if(manual)ids.shift();
- const keys=[...new Set(ids.length?ids:Object.keys(handlers))].filter(id=>Object.hasOwn(handlers,id));
+ const keys=[...new Set(ids)].filter(id=>Object.hasOwn(handlers,id));
  if(keys.some(k=>['openaiAPI','chatgpt','geminiAPI','gemini','googleBenefits'].includes(k))){
   try{profiles=await routeProfiles(isolated??await connect(),keys,manual,selection)}catch(e){routeFailure=e}
  }

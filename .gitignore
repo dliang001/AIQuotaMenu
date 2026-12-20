@@ -12,3 +12,16 @@
 !/quota.mjs
 !/rewards.mjs
 !/test.mjs
+!/package.sh
+!/privacy-check.sh
+!/PrivacyChecks.swift
+!/PRIVACY.md
+!/SECURITY.md
+!/README.en.md
+!/CHANGELOG.md
+!/preview.svg
+!/.github/
+/.github/*
+!/.github/ISSUE_TEMPLATE/
+/.github/ISSUE_TEMPLATE/*
+!/.github/ISSUE_TEMPLATE/bug.yml

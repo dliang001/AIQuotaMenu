@@ -1,5 +1,48 @@
 // Parser invariants and safety checks. All sample inputs are unit tests, never shown in the menu.
 import {test} from 'node:test';
+import {once} from 'node:events';
+import {spawn,execFileSync} from 'node:child_process';
+import {requests,ownsListener,releaseChild,validEndpoint,clickBonus} from './rewards.mjs';
+
+test('Blank commands are inert; no implicit all-account scan or claim',()=>{
+  for(const argv of [[],['claim'],['status'],['auto','workbuddyDaily'],['status','--allow=zcodeRewards','zcodeRewards'],['claim','workbuddyDaily','minimaxDaily'],['bad','zcodeRewards'],['claim','constructor']]) assert.deepEqual(requests(argv),[]);
+  assert.deepEqual(requests(['status','workbuddyDaily']),[{id:'workbuddyDaily',claim:false}]);
+  assert.deepEqual(requests(['auto','--allow=minimaxDaily','workbuddyDaily','minimaxDaily']),[{id:'minimaxDaily',claim:true}]);
+  assert.deepEqual(requests(['claim','zcodeRewards']),[{id:'zcodeRewards',claim:true}]);
+  assert.equal(execFileSync(process.execPath,['quota.mjs','--menu'],{encoding:'utf8'}),'');
+  assert.deepEqual(JSON.parse(execFileSync(process.execPath,['rewards.mjs','claim'],{encoding:'utf8'})).items,[]);
+});
+test('Only a single owned live loopback listener is eligible',()=>{
+  const child={pid:42,exitCode:null,signalCode:null};
+  const good='p42\nn127.0.0.1:46001\n';
+  assert.ok(ownsListener(child,46001,good));
+  for(const t of [good+good, good.replace('42','43'), good.replace('127.0.0.1','*'), ''])assert.ok(!ownsListener(child,46001,t));
+  assert.ok(!ownsListener({...child,exitCode:0},46001,good));
+  assert.ok(validEndpoint('ws://127.0.0.1:46001/devtools/page/abc',46001));
+  for(const url of ['ws://127.0.0.1:46002/devtools/page/x','ws://example.org:46001/devtools/page/x','ws://127.0.0.1:46001/devtools/browser/a'])assert.ok(!validEndpoint(url,46001));
+});
+test('Cleanup leaves a second real process running; no double signal',{timeout:10000},async()=>{
+  const launch=()=>spawn(process.execPath,['-e',"require('net').createServer().listen(0,'127.0.0.1',function(){console.log(this.address().port)})"],{stdio:['ignore','pipe','ignore']});
+  const child=launch(), other=launch();
+  try{
+    const [[msg],[msg2]]=await Promise.all([once(child.stdout,'data'),once(other.stdout,'data')]);
+    if(process.platform==='darwin'){
+      const seen=execFileSync('/usr/sbin/lsof',['-nP',`-iTCP:${Number(msg)}`,'-sTCP:LISTEN','-Fpn'],{encoding:'utf8'});
+      assert.ok(ownsListener(child,Number(msg),seen));assert.ok(!ownsListener(other,Number(msg),seen));
+    }
+    assert.notEqual(Number(msg),Number(msg2));const stopped=once(child,'exit');assert.ok(releaseChild(child));await stopped;
+    assert.equal(releaseChild(child),false);assert.equal(other.kill(0),true);
+  }finally{for(const p of [other,child]) if(p.exitCode===null&&p.signalCode===null)p.kill('SIGTERM')}
+});
+test('Only unambiguous, explicitly labelled rewards; reject paid and conditional actions',()=>{
+  const check=(kind,labels,context='')=>{
+    let count=0;const document={querySelectorAll:()=>labels.map(innerText=>({innerText,getClientRects:()=>[1],getAttribute:()=>null,closest:()=>null,parentElement:{innerText:context},click(){count++}}))};
+    runInNewContext(`(${clickBonus.toString()})(${JSON.stringify(kind)})`,{document,getComputedStyle:()=>({visibility:'visible'}),location:{origin:'https://zcode.z.ai',pathname:'/cn/rewards'}});return count;
+  };
+  assert.equal(check('mini',['每日签到']),1);assert.equal(check('work',['领取积分']),1);assert.equal(check('zcode',['领取奖励']),1);
+  assert.equal(check('mini',['领取']),0);assert.equal(check('work',['购买后领取']),0);assert.equal(check('zcode',['领取','领取']),0);
+  assert.equal(check('zcode',['领取'],'同意条款并绑定'),0);assert.equal(check('zcode',['Claim'],'Start trial'),0);
+});
 import assert from 'node:assert/strict';
 import {parseWeb,parseCodex,parseKimi,parseAgy,parsePanel,workSummary,discover,matchingSite,parseGrokCLI,parseGrokDashboard,mediaRows,parseChatGPTUsage,inspectChatGPTUsage} from './quota.mjs';
 import {describeBenefits,inspectBenefits,playPage,dollars,portals} from './benefits.mjs';
