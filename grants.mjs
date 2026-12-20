@@ -22,7 +22,8 @@ export function inspectGrants(id,privatePage){
   // The user may have multiple billing accounts. Don't select one arbitrarily.
   if(!window.__aqFoundBillingAt){window.__aqFoundBillingAt=performance.now();return null}
   if(performance.now()-window.__aqFoundBillingAt<800)return null;
-  window.__aqGoingToCredits=true;location.assign(paths[0]+'/credits');return null;
+  const ix=new URL(location.href).searchParams.get('authuser');
+  window.__aqGoingToCredits=true;location.assign(paths[0]+'/credits'+(ix&&/^\d{1,2}$/.test(ix)?'?authuser='+ix:''));return null;
  }
  const google=id==='geminiAPI';
  if(google&&!/^\/billing\/[a-z0-9]{6}-[a-z0-9]{6}-[a-z0-9]{6}\/credits(?:\/all)?$/i.test(path))return null;

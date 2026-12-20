@@ -1,7 +1,7 @@
 // Local read-only adapters. No shell, no token refresh, no cookies, no model calls.
 import {inspectGrants,parseGrants} from './grants.mjs';
-import {routeProfiles,profileIssue,ambiguous,openPortal} from './profiles.mjs';
-import {portals,inspectBenefits,probePortal,googleBenefits,playPage,dollars} from './benefits.mjs';
+import {routeProfiles,profileIssue,ambiguous,openPortal,changed,slotIssue} from './profiles.mjs';
+import {portals,inspectBenefits,probePortal,googleBenefits,playPage,benefitPage,dollars} from './benefits.mjs';
 import {readFileSync,existsSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
@@ -16,10 +16,9 @@ for(const k of ['USER','LOGNAME','TMPDIR','__CF_USER_TEXT_ENCODING','SSH_AUTH_SO
 const children=new Set();
 const now=()=>Math.floor(Date.now()/1000);
 const fail=reason=>{throw new Error(reason)};
-const cleanError=new Set([profileIssue,ambiguous,'请登录 Google Cloud','请登录 OpenAI Platform 查看月赠金','请在账单页完成浏览器验证','多个结算账号，请打开指定赠金页','需组织所有者权限查看赠金','当前账单未列出订阅月赠金','未读到有效月赠金明细','请打开赠金页核对余额','请在 ChatGPT 设置中完成验证','此 Chrome 未登录','已登录，未显示用量','未检测到应用或网页','CLI 未授权 · 已配置代理','CLI 未授权','需在用量页查看','页面未提供明确用量','网页已登录，未给出余量','浏览器会话未确认','未安装 CLI','查询超时','未登录','需重新登录','凭据已过期','未配置密钥','未配置账号','接口暂不可用','未返回额度','未识别额度格式','请打开 Chrome','未连接 Chrome 9222','页面未返回额度','网页未展示额度','网页需登录','打开网页后检测','未检测到额度提示','读取受限，稍后再试','用量页未更新','需在网页查看','已登录，需在用量页查看','浏览器不支持隐藏页','用量页加载超时','未找到用量页','请检查账号状态']);
+const cleanError=new Set([profileIssue,ambiguous,changed,slotIssue,'请登录 Google Cloud','请登录 OpenAI Platform 查看月赠金','请在账单页完成浏览器验证','多个结算账号，请打开指定赠金页','需组织所有者权限查看赠金','当前账单未列出订阅月赠金','未读到有效月赠金明细','请打开赠金页核对余额','请在 ChatGPT 设置中完成验证','此 Chrome 未登录','已登录，未显示用量','未检测到应用或网页','CLI 未授权 · 已配置代理','CLI 未授权','需在用量页查看','页面未提供明确用量','网页已登录，未给出余量','浏览器会话未确认','未安装 CLI','查询超时','未登录','需重新登录','凭据已过期','未配置密钥','未配置账号','接口暂不可用','未返回额度','未识别额度格式','请打开 Chrome','未连接 Chrome 9222','页面未返回额度','网页未展示额度','网页需登录','打开网页后检测','未检测到额度提示','读取受限，稍后再试','用量页未更新','需在网页查看','已登录，需在用量页查看','浏览器不支持隐藏页','用量页加载超时','未找到用量页','请检查账号状态']);
 function checked(v){return typeof v==='number'&&Number.isFinite(v)}
 function epoch(v){const t=typeof v==='string'?Date.parse(v)/1000:v;return checked(t)&&t>0?Math.floor(t>1e12?t/1000:t):undefined}
-function mask(s){const m=typeof s==='string'&&s.match(/^([A-Za-z0-9._+-]{1,3})[^@\s]*@([\w.-]{1,45})$/);return m?`${m[1]}•••@${m[2]}`:''}
 function entitlement(s){return typeof s==='string'&&/^[a-zA-Z0-9 _+.-]{1,22}$/.test(s)?s.replace(/^prolite$/i,'Pro Lite').replace(/^\w/,c=>c.toUpperCase()):''}
 function labelMins(v){return v===10080?'每周':v===1440?'每日':v===43200?'30 天':Number.isInteger(v)&&v>0?(v%60===0?`${v/60} 小时`:`${v} 分钟`):'当前'}
 function metric(label,percent,reset,extra={}){if(!checked(percent)||percent<0||percent>100)return null;return {label,percent,reset:epoch(reset),...extra}}
@@ -64,7 +63,7 @@ export function parseCodex(d){
   const expires=ends.length===reset.availableCount?Math.min(...ends):undefined;
   if(!expires||expires>now())rows.push({label:'赠送重置券',value:reset.availableCount+' 次',expires});
  }
- return result(rows,[entitlement(main?.planType||d.account?.planType),mask(d.account?.email)].filter(Boolean).join(' · '),d.ordinaryUsageAllowed===false?'常规用量已受限':'');
+ return result(rows,[entitlement(main?.planType||d.account?.planType),''].filter(Boolean).join(' · '),d.ordinaryUsageAllowed===false?'常规用量已受限':'');
 }
 export function parseAgy(d){
  const rows=[];if(d.status!=='SUCCESS'||d.command?.name!=='usage')fail('请检查账号状态');
@@ -110,7 +109,7 @@ export function parseGrokCLI(d){
 }
 async function claude(){const d=await exec('claude',['auth','status']);if(!d.loggedIn)fail('未登录');fail('已登录，需在用量页查看')}
 // Origin-restricted Chrome use. No debugger discovery beyond loopback, cookies, or chat text.
-const sites={...portals,play:portals.perks,geminiAPI:'https://console.cloud.google.com/billing',openaiAPI:'https://platform.openai.com/settings/organization/billing/credit-grants',gemini:'https://gemini.google.com/usage',claudeWeb:'https://claude.ai/settings/usage',chatgpt:'https://chatgpt.com/settings/usage',grokWeb:'https://grok.com/dashboard/billing',workbuddy:'https://www.workbuddy.cn/profile/plans-usage',kimiWeb:'https://www.kimi.com/code/console',minimax:'https://platform.minimax.cn/console/usage'};
+const sites={...portals,play:portals.perks,benefit:portals.perks,geminiAPI:'https://console.cloud.google.com/billing',openaiAPI:'https://platform.openai.com/settings/organization/billing/credit-grants',gemini:'https://gemini.google.com/usage',claudeWeb:'https://claude.ai/settings/usage',chatgpt:'https://chatgpt.com/settings/usage',grokWeb:'https://grok.com/dashboard/billing',workbuddy:'https://www.workbuddy.cn/profile/plans-usage',kimiWeb:'https://www.kimi.com/code/console',minimax:'https://platform.minimax.cn/console/usage'};
 // Discovery evidence is a hint, never a plan or a login. Only check exact known application and CLI paths.
 const desktopApps={workbuddy:['WorkBuddy AI','WorkBuddy'],kimiWeb:['Kimi','Kimi Code'],minimax:['MiniMax Code','MiniMax Design','MiniMax','MiniMax Agent']};
 const tools={grok:'grok',kimi:'kimi',agy:'agy',claude:'claude',codex:'codex'};
@@ -216,10 +215,10 @@ async function inspect(site,origin,privatePage){
   const root=document.querySelector('main');if(!root)return null;
   const groups=all('li',root).filter(visible).map(e=>e.innerText.trim()).filter(s=>s.length<240&&/(?:\d+\s*%|%\s*\d+)/.test(s)&&/current usage|weekly limit|当前用量|当前使用|本周|每周|周限额/i.test(s));
   if(!groups.length)return media.length?{media,mediaOnly:true}:null;
-  const account=all('[aria-label*="@"], [title*="@"], [data-email]').map(a=>[a.getAttribute('aria-label'),a.title,a.dataset.email].join(' ')).join(' ').match(/([a-z\d._+-]{1,3})[a-z\d._+-]*@([a-z\d.-]+\.[a-z]{2,})/i);
+  // Avoid exposing any email fragment in the report.
   const tier=root.querySelector('h1')?.parentElement.innerText.match(/\b(ULTRA|PRO|PLUS)\b/i)?.[1];
   const updated=all('p',root).map(e=>e.innerText.trim()).find(s=>s.length<68&&/^(?:Updated|Last updated|上次更新|更新于|已于)/i.test(s));
-  return {groups,tier,updated,media,masked:account?`${account[1]}•••@${account[2]}`:'',zone:Intl.DateTimeFormat().resolvedOptions().timeZone};
+  return {groups,tier,updated,media,zone:Intl.DateTimeFormat().resolvedOptions().timeZone};
  }
  if(site==='claudeWeb'&&url.pathname==='/settings/usage'){
   const groups=[];for(const bar of all('[role="progressbar"],progress,[aria-valuenow]').filter(visible)){
@@ -508,22 +507,31 @@ async function googleGrant(){
 const handlers={googleBenefits:()=>connected(googleBenefits),geminiAPI:googleGrant,openaiAPI:openaiGrant,codex:async()=>parseCodex(await exec('codex',['app-server','--stdio'],'codex')),agy:async()=>parseAgy(await exec('agy',['usage','--json'],'text',18000)),deepseek,grok,kimi,claude,
  gemini:()=>web('gemini',true),claudeWeb:()=>web('claudeWeb',true),chatgpt:()=>chatgptWeb(),grokWeb:()=>web('grokWeb',true),workbuddy:()=>web('workbuddy',true),kimiWeb:()=>web('kimiWeb',true),minimax:()=>web('minimax',true)};
 async function run(ids){
+ const selection={google:process.env.AQ_GOOGLE_CONTEXT,openai:process.env.AQ_OPENAI_CONTEXT};
+ if(process.env.AQ_GOOGLE_SLOT!=null)selection.slot=Number(process.env.AQ_GOOGLE_SLOT);
  if(ids[0]==='open'&&Object.hasOwn(sites,ids[1])){const c=await connect();try{
-  const url=ids[1]==='play'?playPage(ids[2]):sites[ids[1]];
-  if(['openaiAPI','overview','openaiPlan','chatgpt'].includes(ids[1]))return await openPortal(c.call,url,'openai');
-  if(['gemini','geminiAPI','play',...Object.keys(portals)].includes(ids[1]))return await openPortal(c.call,url,'google');
+  const url=ids[1]==='benefit'?benefitPage(ids[2]):ids[1]==='play'?playPage(ids[2]):sites[ids[1]];
+  if(['openaiAPI','overview','openaiPlan','chatgpt'].includes(ids[1]))return await openPortal(c.call,url,'openai',selection);
+  if(['gemini','geminiAPI','play','benefit',...Object.keys(portals)].includes(ids[1]))return await openPortal(c.call,url,'google',selection);
   await c.call('Target.createTarget',{url,background:false})}finally{c.close()}return}
  if(ids[0]==='open')throw Error('未知入口');
  const menu=ids[0]==='--menu';if(menu)ids.shift();
  const manual=ids[0]==='--align';if(manual)ids.shift();
  const keys=[...new Set(ids.length?ids:Object.keys(handlers))].filter(id=>Object.hasOwn(handlers,id));
  if(keys.some(k=>['openaiAPI','chatgpt','geminiAPI','gemini','googleBenefits'].includes(k))){
-  try{profiles=await routeProfiles(await connect(),keys,manual)}catch(e){routeFailure=e}
+  try{profiles=await routeProfiles(await connect(),keys,manual,selection)}catch(e){routeFailure=e}
  }
  try{await Promise.all(keys.map(async id=>{
   let a;try{a=await handlers[id]()}catch(e){a={error:cleanError.has(e.message)?e.message:e.name==='TimeoutError'?'查询超时':'接口暂不可用'}}
   const group=['googleBenefits','geminiAPI','gemini'].includes(id)?'google':['openaiAPI','chatgpt'].includes(id)?'openai':null;
-  if(menu&&group&&profiles?.info(group)?.expected)a.sessionScope=profiles.info(group).expected;
+  if(menu&&group&&profiles?.info(group)){
+    const p=profiles.info(group);a.profileOptions=p.choices;
+    if(p.expected)a.sessionScope=p.expected;
+    if(group==='google'){
+     a.slot=p.slot;a.accountSlots=[...new Set([...p.slots,...(a.accountSlots||[])])].sort((a,b)=>a-b);
+     if(p.slot>0&&!p.error&&(!a.rows?.length||a.stale))a.error=slotIssue;
+    }
+   }
   const detected=discover(id);console.log(JSON.stringify({id,checkedAt:now(),detected,...a}));
  }));}finally{await profiles?.close()}
 }

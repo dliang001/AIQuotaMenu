@@ -15,7 +15,7 @@ private struct Source: Identifiable {
     var command: String? = nil
     var grant:Bool { id=="geminiAPI" || id=="openaiAPI" }
     var browser:Bool { scope == .web || grant || id=="googleBenefits" }
-    var interval:TimeInterval { id=="googleBenefits" ? 3600 : (browser ? 900 : 300) }
+    var interval:TimeInterval { browser ? 900 : 300 }
     static let list = [
         Source(id:"googleBenefits",name:"Google 权益",scope:.rewards,origin:"Google One 与开发者权益 · 只读检查"),
         Source(id:"codex",name:"Codex",scope:.agent,origin:"Codex CLI · 仅与同一账号的 ChatGPT 共用方案额度",url:"https://chatgpt.com/codex/settings/usage"),
@@ -38,7 +38,7 @@ private struct Source: Identifiable {
 private struct Metric: Decodable {
     let label: String, percent: Double?, value: String?, negative: Bool?, reset: Double?, resetText: String?
     let expires: Double?, amountLeft: String?, amountTotal: String?, spent: String?, endDate: String?, startDate:String?, grantStatus:String?, unavailable:Bool?
-    let target:String?, action:String?, offer:Bool?
+    let target:String?, action:String?, offer:Bool?, path:String?
     var display: String {
         if amountLeft != nil, let value {return value}
         guard let n = percent else { return value ?? "—" }
@@ -73,7 +73,14 @@ private struct Report: Decodable {
     var allowance:String? = nil
     var linked:Bool? = nil
     var previousWindow:Bool? = nil
-    var playPath:String? = nil
+    var profileOptions:[String]? = nil
+    var slot:Int? = nil
+    var accountSlots:[Int]? = nil
+    var accountCount:Int? = nil
+    var listed:String? = nil
+    var detailsRead:Int? = nil
+    var periodNote:String? = nil
+    var pageZone:String? = nil
     var eligible:String? = nil
     var offer:Bool? = nil
     var absent:Bool {error=="未检测到应用或网页"}
@@ -99,6 +106,12 @@ private let rewardDefaults:[RewardItem] = [
 ]
 private func stamp(_ date: Date,_ format: String = "HH:mm") -> String {
     let f=DateFormatter();f.locale=Locale(identifier:"zh_CN");f.timeZone = .autoupdatingCurrent;f.dateFormat=format;return f.string(from:date)
+}
+private func verifiedAt(_ r:Report)->String {
+    let f=DateFormatter();f.locale=Locale(identifier:"zh_CN")
+    f.timeZone=r.pageZone.flatMap{TimeZone(identifier:$0)} ?? .autoupdatingCurrent
+    f.dateFormat="HH:mm:ss O"
+    return (r.error == nil && r.stale != true ? "核对于 " : "尝试于 ")+f.string(from:r.date)
 }
 private enum Worker {
     static let node: URL? = {
@@ -133,6 +146,35 @@ private enum Worker {
     @Published var web = !UserDefaults.standard.bool(forKey:"webOff")
     @Published var login = SMAppService.mainApp.status == .enabled
     @Published var googlePanel=true
+    @Published var pinned:[String:String]=[:]
+    @Published var googleSlot:Int?=nil
+    private let googleIDs=["googleBenefits","geminiAPI","gemini"]
+    private let openaiIDs=["openaiAPI","chatgpt"]
+    func related(_ group:String)->[String]{group=="google" ? googleIDs : openaiIDs}
+    func busy(_ group:String)->Bool{!running.isDisjoint(with:related(group))}
+    func groupReport(_ group:String)->Report?{
+        related(group).compactMap{reports[$0]}.filter{$0.profileOptions != nil}.max{$0.checkedAt<$1.checkedAt}
+    }
+    private func configure(_ p:Process){
+        var env=p.environment ?? [:]
+        env["AQ_GOOGLE_CONTEXT"]=pinned["google"];env["AQ_OPENAI_CONTEXT"]=pinned["openai"]
+        env["AQ_GOOGLE_SLOT"]=googleSlot.map{String($0)};p.environment=env
+    }
+    func select(_ group:String,context:String?,slot:Int?=nil){
+        guard !busy(group) else{return}
+        pinned[group]=context
+        if group=="google" {googleSlot=slot;announced.removeAll()}
+        for id in related(group){reports.removeValue(forKey:id);lastAttempt.removeValue(forKey:id)}
+        refresh(force:true,one:group=="google" ? "googlePair" : "openaiPair",align:true)
+    }
+    func showGoogle(){
+        guard auto,web,!audit,!busy("google") else{return}
+        let dates=googleIDs.compactMap{lastAttempt[$0]}
+        if dates.count<googleIDs.count || dates.contains(where:{Date().timeIntervalSince($0)>60}) {
+            refresh(force:true,googleOnly:true)
+        }
+    }
+
     @Published var googleAlerts=UserDefaults.standard.bool(forKey:"googleBenefitAlerts")
     private var announced=Set<String>()
     var audit=CommandLine.arguments.contains("--verify-grants")
@@ -181,10 +223,11 @@ private enum Worker {
         if web {refresh(force:true,onlyWeb:true)} else {for s in Source.list where s.browser {reports.removeValue(forKey:s.id)}}
     }
     func manual(){ guard !refreshDisabled else{return};lastManual=Date();refresh(force:true,align:true) }
-    func refresh(force:Bool=false,onlyWeb:Bool=false,opening:Bool=false,one:String?=nil,align:Bool=false){
+    func refresh(force:Bool=false,onlyWeb:Bool=false,opening:Bool=false,one:String?=nil,align:Bool=false,googleOnly:Bool=false){
         now=Date()
         let ids=enabled.filter { s in
-            if let filter=one,filter != s.id && !(filter=="googlePair" && ["googleBenefits","geminiAPI"].contains(s.id)) {return false}
+            if googleOnly && !googleIDs.contains(s.id) {return false}
+            if let filter=one,filter != s.id && !(filter=="googlePair" && googleIDs.contains(s.id)) && !(filter=="openaiPair" && openaiIDs.contains(s.id)){return false}
             if running.contains(s.id) || (onlyWeb && !s.browser) {return false}
             guard !force,let old=reports[s.id] else {return true}
             if old.previousWindow==true, let tried=lastAttempt[s.id],now.timeIntervalSince(tried)<(opening ? 90 : s.interval){return false}
@@ -208,6 +251,7 @@ private enum Worker {
         }.map(\.id)
         if ids.isEmpty{return}
         guard let p=Worker.job(["--menu"] + (align || one != nil ? ["--align"] : []) + ids) else {for id in ids {reports[id] = .failed(id,"未找到 Node 或数据组件")};return}
+        configure(p)
         let jobID=UUID(), pipe=Pipe();p.standardOutput=pipe
         do {try p.run()} catch {for id in ids {reports[id] = .failed(id,"无法启动查询")};return}
         running.formUnion(ids);jobs[jobID]=p;for id in ids {owner[id]=jobID}
@@ -233,14 +277,20 @@ private enum Worker {
         owner.removeValue(forKey:report.id)
         if enabled.contains(where:{$0.id==report.id}) {
             lastAttempt[report.id]=Date()
-            if report.error?.contains("Chrome 窗口不同")==true, var previous=reports[report.id],previous.useful,
-               previous.sessionScope != nil,previous.sessionScope==report.sessionScope,Date().timeIntervalSince(previous.date)<7200 {
-                previous.previousWindow=true;reports[report.id]=previous
-            } else {reports[report.id]=report}
+            // Never show a previous balance after an account or window mismatch.
+            if googleIDs.contains(report.id) || openaiIDs.contains(report.id) {
+                let group=googleIDs.contains(report.id) ? "google" : "openai"
+                for id in related(group) where id != report.id {
+                    if let old=reports[id],old.sessionScope != report.sessionScope || old.slot != report.slot {
+                        reports.removeValue(forKey:id);lastAttempt.removeValue(forKey:id)
+                    }
+                }
+            }
+            reports[report.id]=report
             if googleAlerts && !audit && (report.id=="googleBenefits" || report.id=="geminiAPI") && report.error==nil && report.stale != true {
                 var offers=(report.rows ?? []).filter{$0.offer==true}.map(\.label)
                 if report.offer==true {offers.append("AI Studio 月赠")}
-                for title in offers where announced.insert(title).inserted {notify("Google · "+title,"发现领取入口，请在「领取 → Google 权益」确认资格。")}
+                for title in offers where announced.insert((report.sessionScope ?? "")+String(report.slot ?? 0)+title).inserted {notify("Google · "+title,"发现领取入口，请在「领取 → Google 权益」确认资格。")}
             }
         }
         now=Date();running.remove(report.id)
@@ -330,17 +380,18 @@ private enum Worker {
         googleAlerts=value;UserDefaults.standard.set(value,forKey:"googleBenefitAlerts")
         if value {requestNotifications();checkGoogle()}
     }
-    func portal(_ key:String){
-        let path=key=="play" ? (reports["googleBenefits"]?.playPath ?? "") : ""
+    func portal(_ key:String,path:String=""){
         guard let p=Worker.job(["open",key,path]) else {toast("未找到网页读取组件");return}
+        configure(p)
         p.terminationHandler={ [weak self] proc in
-            if proc.terminationStatus != 0 {DispatchQueue.main.async {self?.toast("请检查 Chrome 9222 连接")}}
+            if proc.terminationStatus != 0 {DispatchQueue.main.async {self?.toast("请检查账号选择和 Chrome 连接")}}
         }
         do {try p.run()}catch{toast("无法打开官网")}
     }
     func open(_ s:Source){
         if let text=s.url, let u=URL(string:text){
             if s.browser, let p=Worker.job(["open",s.id]){
+                configure(p)
                 p.terminationHandler={proc in if proc.terminationStatus != 0 {DispatchQueue.main.async{if s.grant || s.id=="chatgpt" || s.id=="gemini" {self.toast("请检查对应的 Chrome 账单窗口")}else{NSWorkspace.shared.open(u)}}}}
                 do {try p.run();return} catch {}
             }
@@ -401,15 +452,49 @@ private struct Panel: View {
         }
     }
     private var line:some View { Rectangle().fill(ink.rule).frame(height:1) }
-    private var googleBusy:Bool {data.running.contains("googleBenefits") || data.running.contains("geminiAPI")}
-    private func benefitLine(_ name:String,_ detail:String,_ action:String,_ key:String,_ highlighted:Bool=false)->some View {
+    private var googleBusy:Bool {data.busy("google")}
+    private func accountRow(_ group:String)->some View {
+        let google=group=="google", r=data.groupReport(group)
+        let contexts=r?.profileOptions ?? []
+        let active=data.pinned[group] ?? r?.sessionScope
+        let number=contexts.firstIndex(where:{$0==active}).map{String($0+1)}
+        let label=google ? "Google" : "OpenAI"
+        let info=data.reports["googleBenefits"]
+        let count=info?.accountCount.map{"可见 \($0) 个账号"} ?? "账号数未核实"
+        let slots=Set((info?.accountSlots ?? [])+(r?.accountSlots ?? [])+[0]).sorted()
+        let current=data.googleSlot ?? r?.slot ?? 0
+        let profileText=number.map{"资料 "+$0+"/"+String(contexts.count)} ?? (contexts.isEmpty ? "当前窗口" : "选择资料")
+        return HStack(spacing:6){
+            Text(label).fontWeight(.medium).foregroundStyle(ink.heading)
+            if google { Text(count).foregroundStyle(ink.muted) }
+            Spacer(minLength:1)
+            Menu {
+                Button("自动匹配账单窗口"){data.select(group,context:nil)}
+                ForEach(contexts.indices,id:\.self){i in
+                    Button((contexts[i]==active ? "✓  " : "")+"Chrome 资料 \(i+1)"){data.select(group,context:contexts[i])}
+                }
+                if google {
+                    Divider()
+                    ForEach(slots,id:\.self){ix in
+                        Button((ix==current ? "✓  " : "")+(ix==0 ? "默认账号" : "账号槽 \(ix)")){
+                            data.select(group,context:number==nil ? nil : active,slot:ix)
+                        }
+                    }
+                    Button("在 Google One 核对账号 ↗"){data.portal("one")}
+                }
+            } label:{Text(profileText+(google ? (current==0 ? " · 默认" : " · 槽 \(current)") : ""))}
+            .fixedSize().controlSize(.small).disabled(data.busy(group))
+            .help("只列已连接且有相关页面的 Chrome 资料；资料数不是账号总数。多账号请分别打开对应的账单或权益页，再重新核对。选择只在本次运行有效。")
+        }.font(.system(size:11.5)).padding(.vertical,5)
+    }
+    private func benefitLine(_ name:String,_ detail:String,_ action:String,_ key:String,_ highlighted:Bool=false,_ path:String="")->some View {
         HStack(spacing:8){
             VStack(alignment:.leading,spacing:3){
                 Text(name).font(.system(size:13.5,weight:.semibold)).foregroundStyle(ink.heading)
                 Text(detail).font(.system(size:12)).foregroundStyle(highlighted ? ink.warning : ink.muted).fixedSize(horizontal:false,vertical:true)
             }
             Spacer(minLength:3)
-            Button(action+" ↗"){data.portal(key)}.font(.system(size:11.5,weight:.medium)).controlSize(.small).fixedSize().help("打开官方页面，不自动提交").accessibilityLabel(name+" · "+action)
+            Button(action+" ↗"){data.portal(key,path:path)}.font(.system(size:11.5,weight:.medium)).controlSize(.small).fixedSize().help("打开官方页面，不自动提交").accessibilityLabel(name+" · "+action)
         }.padding(.vertical,7)
     }
     private var googleView:some View {
@@ -422,8 +507,16 @@ private struct Panel: View {
                     Toggle("提醒",isOn:Binding(get:{data.googleAlerts},set:{data.setGoogleAlerts($0)})).toggleStyle(.switch).controlSize(.mini).font(.system(size:11)).help("发现明确的领取入口时提醒，不自动兑换")
                     Button(googleBusy ? "检查中…" : "重新核对"){data.checkGoogle()}.controlSize(.small).disabled(googleBusy)
                 }.padding(.vertical,8)
-                Text("仅打开官方领取页，资格和条款由你确认。金额不叠加。")
-                    .font(.system(size:11.5)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.bottom,7)
+                accountRow("google")
+                if let total=r?.listed, let matched=r?.detailsRead {
+                    let actions=(r?.rows ?? []).filter{$0.offer==true && $0.target=="benefit"}.count
+                    Text("会员明细 \(matched)/\(total) · 已核实 \(actions) 个领取入口，需确认资格")
+                        .font(.system(size:11.5)).foregroundStyle(ink.teal).frame(maxWidth:.infinity,alignment:.leading).padding(.bottom,5)
+                }
+                if let note=r?.periodNote {
+                    let posted=studio?.rows?.first?.startDate.map{" · 入账 "+$0} ?? ""
+                    Text(note+posted).font(.system(size:11.5)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.bottom,5)
+                }
                 line
                 benefitLine("AI Studio · 共享抵扣",geminiAPIDetail(),studio?.offer==true ? "去领取" : "核对","studio",studio?.offer==true)
                 line
@@ -431,7 +524,7 @@ private struct Panel: View {
                 if let rows=r?.rows,!rows.isEmpty {
                     ForEach(rows.indices,id:\.self){ i in
                         let m=rows[i]
-                        benefitLine(m.label,m.value ?? "待核实",m.action ?? "查看",m.target ?? "perks",m.offer==true);line
+                        benefitLine(m.label,m.value ?? "待核实",m.action ?? "查看",m.target ?? "perks",m.offer==true,m.path ?? "");line
                     }
                     if let note=r?.note,!note.isEmpty {Text(note).font(.caption).foregroundStyle(ink.warning).padding(6)}
                 }else{
@@ -535,7 +628,7 @@ private struct Panel: View {
                         Button("退出 AI 额度"){NSApp.terminate(nil)}.keyboardShortcut("q")
                     } label: {Image(systemName:"gearshape").frame(width:22,height:26)}.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("设置与退出").accessibilityLabel("设置与退出")
                 }
-                Picker("类别",selection:$data.scope){ForEach(Scope.allCases){s in Text(s.rawValue).tag(s)}}.labelsHidden().pickerStyle(.segmented).tint(Color(red:0.063,green:0.475,blue:0.42)).controlSize(.regular).onChange(of:data.scope){_,_ in data.expanded=false;if data.scope == .rewards && !data.googlePanel {data.ensureRewards()}}
+                Picker("类别",selection:$data.scope){ForEach(Scope.allCases){s in Text(s.rawValue).tag(s)}}.labelsHidden().pickerStyle(.segmented).tint(Color(red:0.063,green:0.475,blue:0.42)).controlSize(.regular).onChange(of:data.scope){_,_ in data.expanded=false;if data.scope == .rewards {if data.googlePanel {data.showGoogle()} else {data.ensureRewards()}}}
             }.padding(.top,14).padding(.horizontal,18).padding(.bottom,12)
             line
             ScrollViewReader { reader in
@@ -545,7 +638,7 @@ private struct Panel: View {
                         if data.scope == .rewards {
                             Picker("领取方式",selection:$data.googlePanel){Text("Google 权益").tag(true);Text("签到与活动").tag(false)}
                                 .labelsHidden().pickerStyle(.segmented).controlSize(.small).padding(.top,10)
-                                .onChange(of:data.googlePanel){_,google in if !google {data.ensureRewards()}}
+                                .onChange(of:data.googlePanel){_,google in if google {data.showGoogle()}else{data.ensureRewards()}}
                             if data.googlePanel {googleView} else {rewardsView}
                         } else if data.scope == .sources {
                             HStack {
@@ -554,6 +647,7 @@ private struct Panel: View {
                                 Text("读到额度 \(data.active.count) 项").font(.system(size:12)).monospacedDigit()
                             }.padding(.vertical,11).foregroundStyle(ink.muted)
                             line
+                            if data.web {accountRow("google");accountRow("openai");line}
                             ForEach(data.catalog){s in connection(s);line}
                             Text("识别到客户端只代表本机装有该应用。请在这里打开的网页中登录，再点该行的刷新。不同入口不合计。")
                                 .font(.system(size:12)).foregroundStyle(ink.muted).padding(.vertical,12)
@@ -565,6 +659,7 @@ private struct Panel: View {
                                     Spacer();Text("剩余 / 获赠").font(.system(size:11.5))
                                 }.foregroundStyle(ink.muted).padding(.top,11)
                                 ForEach(data.selected.filter{$0.grant}){s in
+                                    accountRow(s.id=="geminiAPI" ? "google" : "openai")
                                     if let r=data.reports[s.id],r.useful {section(s,r)} else {connection(s)}
                                     if s.id=="geminiAPI" {
                                         HStack(spacing:5){
@@ -613,8 +708,8 @@ private struct Panel: View {
             HStack(spacing:6){
                 if !data.notice.isEmpty {Text(data.notice).lineLimit(1).minimumScaleFactor(0.8);Spacer()}
                 else if data.scope == .rewards && data.googlePanel {
-                    Text(googleBusy ? "正在核对权益…" : (data.reports["googleBenefits"].map{"权益检查于 "+stamp($0.date,"HH:mm:ss")} ?? "未读取"));Spacer()
-                    Text(data.web && data.auto ? "权益每小时 · 账单 15 分钟" : "未自动检查")
+                    Text(googleBusy ? "正在核对权益…" : (data.reports["googleBenefits"].map{verifiedAt($0)} ?? "未读取"));Spacer()
+                    Text(data.web && data.auto ? "权益 / 账单 15 分钟" : "未自动检查")
                 } else if data.scope == .rewards {
                     Text(!data.rewardRunning.isEmpty ? "正在检查活动…" : (data.latestReward.map {"活动检查于 "+stamp($0,"HH:mm:ss")} ?? "暂无数据")).monospacedDigit();Spacer()
                     Text(data.web ? "每 5 分钟 · 网页 15 分钟" : "每 5 分钟").help("自动开关开启后按各自的下次检查时间运行")
@@ -799,7 +894,7 @@ private struct Panel: View {
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool{if !popover.isShown{toggle()};return false}
     @objc private func toggle(){
         if popover.isShown {popover.performClose(nil);return}
-        guard let b=item.button else{return};monitor.now=Date();if monitor.auto{monitor.refresh(opening:true)}
+        guard let b=item.button else{return};monitor.now=Date();if monitor.auto{if monitor.scope == .rewards && monitor.googlePanel {monitor.showGoogle()};monitor.refresh(opening:true)}
         popover.show(relativeTo:b.bounds,of:b,preferredEdge:.minY);popover.contentViewController?.view.window?.makeKey()
     }
     private func verify(_ n:Int){
@@ -858,6 +953,10 @@ private struct Panel: View {
         report["net"]=monitor.reports["openaiAPI"]?.net ?? "unknown"
         report["allowance"]=monitor.reports["openaiAPI"]?.allowance ?? "unknown"
         report["studio"]=monitor.reports["geminiAPI"]?.eligible ?? "unknown"
+        if let g=monitor.reports["googleBenefits"] {
+            report["oneDetails"]=g.detailsRead;report["oneTotal"]=g.listed;report["visibleAccounts"]=g.accountCount
+            report["confirmedButtons"]=(g.rows ?? []).filter{$0.offer==true && $0.target=="benefit"}.count
+        }
         report["openaiSnapshot"]=monitor.reports["openaiAPI"]?.stale ?? false
         for key in ["geminiAPI","openaiAPI","codex","googleBenefits","chatgpt"] {
             report[key]=monitor.reports[key]?.rows?.map{[$0.label,$0.display,$0.endDate ?? $0.resetLabel(Date())].joined(separator:" ")} ?? []

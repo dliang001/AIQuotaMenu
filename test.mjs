@@ -193,3 +193,50 @@ test('No background window activation or navigation in a mismatched profile; onl
  const r=await routeProfiles(c,['chatgpt'],false);assert.throws(()=>r.client('openai'),/窗口不同/);await r.close();
  assert.ok(!calls.some(([m])=>m==='Page.navigate'||m==='Target.activateTarget'));assert.deepEqual(calls.filter(([m])=>m==='Target.closeTarget').map(([,p])=>p.targetId),['helper']);
 });
+import {benefitPage,summarizeAccounts} from './benefits.mjs';
+import {chooseProfile,slotExpression,accountSlot,accountURL} from './profiles.mjs';
+test('Offer list is not a claim; details require an enabled button',()=>{
+ const path='/benefits/'+'b'.repeat(32);
+ const dom={querySelectorAll:()=>['Google Store rewards','Google Flow Benefit','Google Calendar Appointments Scheduling features','redirect'].map((label,i)=>({origin:i===3?'https://elsewhere.invalid':'https://one.google.com',pathname:[path,'/benefits/'+'e'.repeat(32),'/benefits/calendar_appointments_user_benefit','/benefits/'+'f'.repeat(32)][i],getAttribute:()=> 'View details for '+label,getClientRects:()=>[1]}))};
+ const perks=rendered(inspectBenefits,portals.perks,'Your current benefits\n3 available',['perks',portals.perks],dom);
+ assert.equal(perks.items.length,3);assert.equal(perks.items[0].id,'store');
+ const btn={innerText:'Claim benefit',disabled:false,getClientRects:()=>[1],getAttribute:()=>null,closest:()=>null};
+ const probe=text=>rendered(inspectBenefits,benefitPage(path),'Google Store\nAvailable now\n'+text,['store',benefitPage(path)],{querySelectorAll:()=>[btn]});
+ const a=describeBenefits({perks,store:probe('Get 5% back in Store credit')});
+ assert.equal(a.detailsRead,3);assert.equal(a.rows.filter(r=>r.offer).length,1);assert.match(a.rows.find(r=>r.offer).value,/5%/);
+ assert.equal(probe('Already claimed').claimable,false);btn.disabled=true;assert.equal(probe('Claim benefit').claimable,false);
+ assert.equal(benefitPage('/benefits/calendar_appointments_user_benefit'),'https://one.google.com/benefits/calendar_appointments_user_benefit');
+ for(const p of ['https://elsewhere.invalid',path+'?redirect=x',path+'/claim',path+'#activate',undefined,'/benefits/../checkout'])assert.equal(benefitPage(p),portals.perks);
+});
+test('Prior cohort is not replaced by calendar month',()=>{
+ const dev={monthly:[{month:"May '32",balance:'15',total:'20'}],nvidia:true};
+ const prev=describeBenefits({dev,now:new Date(2032,5,12)});assert.match(prev.periodNote,/6 月批次未列出/);assert.ok(!prev.rows.some(r=>r.offer));assert.match(prev.rows[0].label,/2032 年 5 月/);
+ assert.equal(describeBenefits({dev,now:new Date(2032,4,12)}).periodNote,null);
+});
+test('Count visible signed-in entries, not duplicates or hidden addresses',()=>{
+ const users=['alpha','alpha','beta','gamma','delta'].map((x,i)=>({innerText:x+'@'+'example.invalid'+(i===3?' signed out':''),getClientRects:()=>i===4?[]:[1],closest:()=>null,getAttribute:()=>null,href:i===2?'https://accounts.google.com/?authuser=1':''}));
+ const r=rendered(summarizeAccounts,'https://ogs.google.com/','Sign out of all accounts',[],{querySelectorAll:()=>users});assert.equal(r.visible,2);assert.equal(r.slots[0],1);assert.doesNotMatch(JSON.stringify(r),/@|alpha|beta|gamma/);
+ assert.equal(rendered(summarizeAccounts,'https://other.invalid/','Sign out',[],{querySelectorAll:()=>users}),null);
+});
+test('Closed profile and conflicting slots never fall back silently',()=>{
+ const tab=(browserContextId,url)=>({type:'page',url,browserContextId});const t=[tab('A',portals.one),tab('B',portals.perks),tab('B','https://gemini.google.com/u/2/usage')];
+ assert.match(chooseProfile(t,'google','A').error,/多个/);assert.match(chooseProfile(t,'google','A',{google:'B'}).error,/账号/);
+ const b=chooseProfile(t,'google','A',{google:'B',slot:2});assert.equal(b.expected,'B');assert.deepEqual(b.slots,[0,2]);assert.equal(b.error,undefined);
+ assert.match(chooseProfile(t,'google','A',{google:'C'}).error,/关闭/);
+ assert.equal(chooseProfile([tab('A',portals.overview),tab('B',portals.overview)],'openai','A',{openai:'B'}).expected,'B');
+});
+test('Secondary account redirects and inconsistent frames rejected',()=>{
+ assert.equal(accountSlot(portals.one+'?authuser=2'),2);assert.equal(accountSlot(portals.one+'u/2/benefits?authuser=3'),-1);
+ assert.equal(accountSlot(portals.one+'?authuser=other'),-1);assert.equal(accountURL(portals.one,0),portals.one);assert.equal(accountURL(portals.dev,2),portals.dev+'?authuser=2');
+ assert.throws(()=>accountURL('https://elsewhere.invalid/',1));assert.throws(()=>accountURL(portals.one,-1));
+ const probe=(url,frames=[])=>runInNewContext(slotExpression('true',2),{location:new URL(url),URL,document:{querySelectorAll:()=>frames}});
+ assert.equal(probe(portals.one),null);assert.equal(probe(portals.one+'?authuser=2'),true);assert.equal(probe(portals.one+'?authuser=2',[{src:'https://ogs.google.com/a?authuser=0'}]),null);
+});
+test('Missing detail paths do not imply claimable rewards',()=>{
+ const d=describeBenefits({perks:{count:'7',items:[]}});assert.equal(d.detailsRead,0);assert.match(d.note,/明细未读全/);assert.equal(d.rows.some(x=>x.offer),false);
+});
+test('Portal calendar, not the shell time zone, determines the month',()=>{
+ const dev={monthly:[{month:"Feb '32",balance:'11',total:'15'}]};const now=new Date('2032-01-31T22:30:00Z');
+ assert.equal(describeBenefits({one:{zone:'Asia/Shanghai'},dev,now}).periodNote,null);
+ assert.match(describeBenefits({one:{zone:'UTC'},dev,now}).periodNote,/1 月批次/);
+});
