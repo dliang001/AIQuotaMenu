@@ -240,3 +240,25 @@ test('Portal calendar, not the shell time zone, determines the month',()=>{
  assert.equal(describeBenefits({one:{zone:'Asia/Shanghai'},dev,now}).periodNote,null);
  assert.match(describeBenefits({one:{zone:'UTC'},dev,now}).periodNote,/1 月批次/);
 });
+
+import {requestFor,sessionPath} from './accounts.mjs';
+test('No Google membership signals: never count default navigation links as a verified account',()=>{
+ const r=describeBenefits({one:null,dev:null,perks:null,points:null});
+ assert.equal(r.stale,true);assert.match(r.error,/未读到/);assert.deepEqual(r.rows,[]);
+});
+test('New login profiles require a UUID and a known service; no names or paths as input',()=>{
+ const a='10000000-0000-4000-8000-000000000001',b='10000000-0000-4000-8000-000000000002';
+ assert.notEqual(sessionPath('/example','openai',a),sessionPath('/example','google',a));
+ assert.notEqual(sessionPath('/example','google',a),sessionPath('/example','google',b));
+ for(const v of ['','../../profile','default',a+'/extra',null])assert.throws(()=>sessionPath('/example','google',v));
+ assert.throws(()=>sessionPath('/example','../',b));
+});
+test('Manual account pipe permits only its own sources, never arbitrary URLs, CLI or claims',()=>{
+ const job='10000000-0000-4000-8000-000000000003';
+ assert.equal(requestFor('google',{action:'login',url:'https://other.invalid/'}).login,'https://gemini.google.com/');
+ assert.equal(requestFor('openai',{action:'login'}).login,'https://chatgpt.com/');
+ assert.deepEqual(requestFor('openai',{action:'read',job,ids:['openaiAPI','chatgpt']}).args,['--menu','openaiAPI','chatgpt']);
+ for(const ids of [[],['codex'],['gemini','chatgpt'],['deepseek'],['claim'],['--align']])assert.equal(requestFor('google',{action:'read',job,ids}),null);
+ for(const req of [{action:'open',key:'googleBenefits'},{action:'open',key:'https://other.invalid/'},{action:'read',ids:['chatgpt']},{action:'eval'},{action:'open',key:'studio'}])assert.equal(requestFor('openai',req),null);
+ assert.equal(requestFor('google',{action:'open',key:'openaiAPI'}),null);
+});

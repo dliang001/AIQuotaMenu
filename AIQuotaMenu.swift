@@ -29,7 +29,7 @@ private struct Source: Identifiable {
         Source(id:"workbuddy",name:"WorkBuddy",scope:.web,origin:"Chrome 9222 · 套餐与用量 · 已安装不代表网页登录",url:"https://www.workbuddy.cn/profile/plans-usage"),
         Source(id:"kimiWeb",name:"Kimi",scope:.web,origin:"Chrome 9222 · Kimi 控制台，与 CLI 分开核对，不合计",url:"https://www.kimi.com/code/console"),
         Source(id:"minimax",name:"MiniMax",scope:.web,origin:"Chrome 9222 · 国内站 Coding Plan 用量，非设计端点数",url:"https://platform.minimax.cn/console/usage"),
-        Source(id:"chatgpt",name:"ChatGPT",scope:.web,origin:"Chrome 9222 · 设置 → 用量 · 仅与同一账号的 Codex 共用",url:"https://chatgpt.com/settings/usage"),
+        Source(id:"chatgpt",name:"ChatGPT",scope:.web,origin:"Chrome · 设置 → 用量 · 仅与同一账号的 Codex 共用",url:"https://chatgpt.com/settings/usage"),
         Source(id:"claudeWeb",name:"Claude",scope:.web,origin:"Chrome · Claude 用量页",url:"https://claude.ai/settings/usage"),
         Source(id:"claude",name:"Claude Code",scope:.agent,origin:"Claude CLI · 仅检查登录状态，订阅额度见网页用量页",command:"claude auth login"),
         Source(id:"kimi",name:"Kimi Code",scope:.agent,origin:"Kimi Code · 当前 CLI 账号的用量接口",command:"~/.kimi-code/bin/kimi login")
@@ -68,7 +68,7 @@ private struct Report: Decodable {
     let id: String, checkedAt: Double, rows: [Metric]?, sub: String?, note: String?, error: String?, stale: Bool?
     var detected:String? = nil
     var parts:[Metric]? = nil
-    var sessionScope:String? = nil // transient Chrome context; never saved to defaults or QA output
+    var sessionScope:String? = nil // transient context or local random profile ID; never export browser context
     var net:String? = nil
     var allowance:String? = nil
     var linked:Bool? = nil
@@ -135,7 +135,170 @@ private enum Worker {
         p.environment=env;p.standardError=FileHandle.nullDevice;p.standardInput=FileHandle.nullDevice;p.standardOutput=FileHandle.nullDevice;return p
     }
 }
+private struct WebIdentity:Codable,Identifiable,Equatable {
+    let id:UUID, group:String, number:Int
+    var alias:String? = nil
+    var label:String{ alias ?? "独立账号 \(number)" }
+    var folder:URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/AIQuotaMenu/Accounts/\(group)-\(id.uuidString)",isDirectory:true) }
+}
+private struct AccountMessage:Decodable {
+    let event:String,job:UUID?,report:Report?
+}
+@MainActor private final class AccountChannel {
+    let process:Process
+    private let input=Pipe(),output=Pipe()
+    var ready=false,closing=false
+    init?(_ item:WebIdentity){
+        guard let p=Worker.job(["--account",item.group,item.id.uuidString]) else{return nil}
+        process=p;p.standardInput=input;p.standardOutput=output
+    }
+    func start(_ deliver:@escaping @MainActor (AccountMessage?)->Void)throws{
+        try process.run()
+        let pipe=output.fileHandleForReading
+        DispatchQueue.global(qos:.utility).async {
+            var buffer=Data()
+            while true {
+                let d=pipe.availableData;if d.isEmpty {break};buffer.append(d)
+                if buffer.count>262144 {break}
+                while let nl=buffer.firstIndex(of:10){
+                    let line=Data(buffer[..<nl]);buffer.removeSubrange(...nl)
+                    if let msg=try? JSONDecoder().decode(AccountMessage.self,from:line){DispatchQueue.main.async{deliver(msg)}}
+                }
+            }
+            DispatchQueue.main.async{deliver(nil)}
+        }
+    }
+    func send(_ value:[String:Any])->Bool{
+        guard process.isRunning,let data=try? JSONSerialization.data(withJSONObject:value) else{return false}
+        do{try input.fileHandleForWriting.write(contentsOf:data+Data([10]));return true}catch{return false}
+    }
+    func close(){
+        // A worker can still be awaiting a discarded query. Do not wait for readline EOF.
+        try? input.fileHandleForWriting.close()
+        if ready && process.isRunning {process.terminate()}
+        closing=true;ready=false
+    }
+}
 @MainActor private final class Monitor: ObservableObject {
+    @Published var accounts:[WebIdentity] = {
+        guard let raw=UserDefaults.standard.data(forKey:"localWebProfiles"),let list=try? JSONDecoder().decode([WebIdentity].self,from:raw) else{return []}
+        var seen=Set<UUID>()
+        return list.filter{["google","openai"].contains($0.group) && $0.number>0 && $0.number<10000 && seen.insert($0.id).inserted}
+    }()
+    @Published var current:[String:UUID]=[:]
+    @Published var sessionState:[UUID:String]=[:]
+    @Published var pendingRemove:UUID?
+    @Published var renameID:UUID?
+    @Published var nickname=""
+    func rename(_ item:WebIdentity){
+        guard renameID==item.id, let idx=accounts.firstIndex(where:{$0.id==item.id}) else{return}
+        let name=String(nickname.trimmingCharacters(in:.whitespacesAndNewlines).prefix(12))
+        guard !name.contains("@"), !name.contains("://") else{toast("只需填昵称，不要填邮箱或网址");return}
+        guard name.isEmpty || !accounts.contains(where:{$0.id != item.id && $0.group==item.group && $0.label==name}) else{toast("这个名字已在使用");return}
+        accounts[idx].alias=name.isEmpty ? nil : name;storeAccounts();renameID=nil;nickname=""
+    }
+    private var channels:[UUID:AccountChannel]=[:]
+    private var verifiedSessions=Set<UUID>()
+    private var accountJobs:[UUID:UUID]=[:]
+    private func storeAccounts(){
+        if let raw=try? JSONEncoder().encode(accounts){UserDefaults.standard.set(raw,forKey:"localWebProfiles")}
+    }
+    func selectedAccount(_ group:String)->WebIdentity?{accounts.first{$0.group==group && $0.id==current[group]}}
+    private func resetGroup(_ group:String){
+        for id in related(group){reports.removeValue(forKey:id);lastAttempt.removeValue(forKey:id);owner.removeValue(forKey:id);running.remove(id)}
+        if group=="google" {googleSlot=nil;announced.removeAll()}
+        pinned[group]=nil;pendingRemove=nil;renameID=nil;nickname=""
+    }
+    private func changeGroup(_ group:String,_ item:WebIdentity?){
+        resetGroup(group);current[group]=item?.id
+        UserDefaults.standard.set(item?.id.uuidString,forKey:"activeWeb."+group)
+    }
+    func addAccount(_ group:String){
+        guard web, ["google","openai"].contains(group) else{return}
+        let numbers=Set(accounts.filter{$0.group==group}.map(\.number))
+        guard let i=(1...99).first(where:{!numbers.contains($0)}) else {toast("请先移除不再使用的账号");return}
+        let item=WebIdentity(id:UUID(),group:group,number:i)
+        accounts.append(item);storeAccounts();loginAccount(item)
+    }
+    func loginAccount(_ item:WebIdentity,showLogin:Bool=true){
+        guard web,accounts.contains(item) else{return}
+        if current[item.group]==item.id && !showLogin && channels[item.id] != nil {return}
+        changeGroup(item.group,item)
+        if let ch=channels[item.id] {
+            if showLogin {verifiedSessions.remove(item.id);_ = ch.send(["action":"login"]);sessionState[item.id]="登录后点核对"}
+            else if auto && ch.ready && verifiedSessions.contains(item.id) {checkAccount(item.group)}
+            return
+        }
+        guard let channel=AccountChannel(item) else{sessionState[item.id]="缺少 Node";return}
+        sessionState[item.id]="正在打开…";channels[item.id]=channel
+        do{
+            try channel.start{[weak self,weak channel] msg in
+                guard let self,let channel,self.channels[item.id]===channel else{return}
+                guard let msg else {
+                    self.channels[item.id]=nil;self.verifiedSessions.remove(item.id)
+                    self.sessionState[item.id]=(channel.ready || channel.closing) ? "已关闭 · 点打开重连" : "打开失败 · 检查 Chrome"
+                    for id in self.accountJobs.filter({$0.value==item.id}).map(\.key){self.accountJobs[id]=nil;self.finish(id,self.related(item.group))}
+                    if self.current[item.group]==item.id{self.resetGroup(item.group)}
+                    return
+                }
+                if msg.event=="ready" {
+                    guard !channel.closing else{if channel.process.isRunning{channel.process.terminate()};return}
+                    channel.ready=true;self.sessionState[item.id]="登录后点核对"
+                    if self.current[item.group]==item.id {self.resetGroup(item.group)}
+                    return
+                }
+                if msg.event=="failed" {self.toast("请核对独立窗口和页面状态");return}
+                guard let job=msg.job,self.accountJobs[job]==item.id else{return}
+                if msg.event=="done" {self.accountJobs[job]=nil;self.finish(job,self.related(item.group));return}
+                if msg.event=="report",var r=msg.report,self.current[item.group]==item.id,self.owner[r.id]==job,self.related(item.group).contains(r.id){
+                    r.sessionScope=item.id.uuidString;r.profileOptions=[]
+                    self.accept(r,job)
+                    if r.id=="chatgpt" || r.id=="gemini" {self.sessionState[item.id]=r.useful ? "网页已核对 · "+stamp(r.date) : (r.error ?? "网页待核实")}
+                }
+            }
+        }catch{channels[item.id]=nil;sessionState[item.id]="无法打开登录窗口"}
+    }
+    func checkAccount(_ group:String){
+        guard web,!busy(group) else{return}
+        refresh(force:true,one:group=="google" ? "googlePair" : "openaiPair",align:true)
+    }
+    func closeAccount(_ item:WebIdentity){
+        guard !busy(item.group) else{return}
+        channels[item.id]?.close();sessionState[item.id]="正在关闭…"
+    }
+    func removeAccount(_ item:WebIdentity){
+        guard accounts.contains(item),pendingRemove==item.id,channels[item.id]==nil,!busy(item.group) else{return}
+        if FileManager.default.fileExists(atPath:item.folder.path){
+            do {
+                let f=item.folder.standardizedFileURL
+                guard f.resolvingSymlinksInPath().path==f.path,let files=try? FileManager.default.contentsOfDirectory(atPath:f.path), !files.contains(where:{$0.hasPrefix("Singleton")}) else{toast("请先退出该独立 Chrome");return}
+                try FileManager.default.trashItem(at:f,resultingItemURL:nil)
+            }catch{toast("未移除，请先关闭对应的独立 Chrome");return}
+        }
+        if current[item.group]==item.id {changeGroup(item.group,nil)}
+        accounts.removeAll{$0.id==item.id};sessionState[item.id]=nil;pendingRemove=nil;storeAccounts();toast("已移除。浏览器资料如存在已移到废纸篓")
+    }
+    func online(_ item:WebIdentity)->Bool {channels[item.id]?.ready==true}
+    func opened(_ item:WebIdentity)->Bool {channels[item.id] != nil}
+    private func managedRead(_ group:String,_ id:UUID,_ ids:[String]){
+        guard !ids.isEmpty else{return}
+        let job=UUID()
+        guard let ch=channels[id],ch.ready,ch.send(["action":"read","ids":ids,"job":job.uuidString]) else{
+            for key in ids {reports[key] = .failed(key,"请在「来源」打开独立账号");lastAttempt[key]=Date()};return
+        }
+        verifiedSessions.insert(id)
+        running.formUnion(ids);accountJobs[job]=id;for key in ids{owner[key]=job}
+        DispatchQueue.main.asyncAfter(deadline:.now()+68){[weak self] in
+            guard let self,self.accountJobs.removeValue(forKey:job) != nil else{return}
+            self.finish(job,ids)
+        }
+    }
+    private func managedOpen(_ key:String,_ path:String="")->Bool{
+        let group=["openaiAPI","overview","openaiPlan","chatgpt"].contains(key) ? "openai" : "google"
+        guard let id=current[group] else{return false}
+        if !web || channels[id]?.ready != true || channels[id]?.send(["action":"open","key":key,"path":path]) != true {toast("请在「来源」打开这个独立账号")}
+        return true
+    }
     @Published var reports:[String:Report]=[:]
     @Published var running=Set<String>()
     @Published var scope:Scope = .all
@@ -162,10 +325,10 @@ private enum Worker {
     }
     func select(_ group:String,context:String?,slot:Int?=nil){
         guard !busy(group) else{return}
+        changeGroup(group,nil)
         pinned[group]=context
-        if group=="google" {googleSlot=slot;announced.removeAll()}
-        for id in related(group){reports.removeValue(forKey:id);lastAttempt.removeValue(forKey:id)}
-        refresh(force:true,one:group=="google" ? "googlePair" : "openaiPair",align:true)
+        if group=="google" {googleSlot=slot}
+        if auto {checkAccount(group)} else {toast("已切换，点核对或 ↻ 刷新")}
     }
     func showGoogle(){
         guard auto,web,!audit,!busy("google") else{return}
@@ -203,13 +366,16 @@ private enum Worker {
     var latest: Date? { selected.compactMap { reports[$0.id]?.date }.max() }
     var latestReward: Date? { rewards.compactMap { $0.checkedAt }.max().map { Date(timeIntervalSince1970:$0) } }
     func begin(){
-        refresh(force:true,align:audit)
+        for group in ["google","openai"] {
+            if let raw=UserDefaults.standard.string(forKey:"activeWeb."+group),let v=UUID(uuidString:raw),accounts.contains(where:{$0.id==v && $0.group==group}) {current[group]=v}
+        }
+        if auto || audit {refresh(force:true,align:audit)}
         timer=Timer.scheduledTimer(withTimeInterval:15,repeats:true){ [weak self] _ in Task { @MainActor in self?.tick() } };timer?.tolerance=2
-        if !audit && (rewardAuto.values.contains(true) || googleAlerts) {requestNotifications()}
+        if auto && !audit && (rewardAuto.values.contains(true) || googleAlerts) {requestNotifications()}
         autoRewardsIfDue()
     }
     func tick(){now=Date();if auto {refresh()};autoRewardsIfDue()}
-    func stop(){timer?.invalidate();for p in jobs.values where p.isRunning {p.terminate()};if let p=rewardJob,p.isRunning {p.terminate()}}
+    func stop(){timer?.invalidate();for ch in channels.values {ch.close()};for p in jobs.values where p.isRunning {p.terminate()};if let p=rewardJob,p.isRunning {p.terminate()}}
     func toast(_ text:String){notice=text;tipTimer?.invalidate();tipTimer=Timer.scheduledTimer(withTimeInterval:4,repeats:false){ [weak self] _ in Task { @MainActor in self?.notice="" } }}
     func toggleLogin(){
         do { if SMAppService.mainApp.status == .enabled {try SMAppService.mainApp.unregister()}else{try SMAppService.mainApp.register()} }
@@ -217,15 +383,19 @@ private enum Worker {
         login=SMAppService.mainApp.status == .enabled
         if SMAppService.mainApp.status == .requiresApproval { toast("请在系统设置中允许登录项");SMAppService.openSystemSettingsLoginItems() }
     }
-    func toggleAuto(){auto.toggle();UserDefaults.standard.set(!auto,forKey:"manualOnly");tick()}
+    func toggleAuto(){
+        auto.toggle();UserDefaults.standard.set(!auto,forKey:"manualOnly")
+        if auto && !audit && (rewardAuto.values.contains(true) || googleAlerts) {requestNotifications()}
+        toast(auto ? "已开启自动刷新" : "手动刷新 · 暂停定时检查和自动领取");tick()
+    }
     func toggleWeb(){
         web.toggle();UserDefaults.standard.set(!web,forKey:"webOff")
-        if web {refresh(force:true,onlyWeb:true)} else {for s in Source.list where s.browser {reports.removeValue(forKey:s.id)}}
+        if web {if auto {refresh(force:true,onlyWeb:true)}} else {for s in Source.list where s.browser {reports.removeValue(forKey:s.id)}}
     }
     func manual(){ guard !refreshDisabled else{return};lastManual=Date();refresh(force:true,align:true) }
     func refresh(force:Bool=false,onlyWeb:Bool=false,opening:Bool=false,one:String?=nil,align:Bool=false,googleOnly:Bool=false){
         now=Date()
-        let ids=enabled.filter { s in
+        var requested=enabled.filter { s in
             if googleOnly && !googleIDs.contains(s.id) {return false}
             if let filter=one,filter != s.id && !(filter=="googlePair" && googleIDs.contains(s.id)) && !(filter=="openaiPair" && openaiIDs.contains(s.id)){return false}
             if running.contains(s.id) || (onlyWeb && !s.browser) {return false}
@@ -249,6 +419,15 @@ private enum Worker {
             if old.rows?.contains(where:{$0.expired(now)})==true && age>60 {return true}
             return age >= (opening && (!s.browser || s.id=="grokWeb") && old.useful ? 90 : s.interval)
         }.map(\.id)
+        // Never route an explicitly selected profile to the shared browser, even if offline.
+        for group in ["google","openai"] {
+            guard let active=current[group] else{continue}
+            let own=requested.filter{related(group).contains($0)}
+            requested.removeAll{related(group).contains($0)}
+            if !busy(group) && (force || verifiedSessions.contains(active)) {managedRead(group,active,own)}
+            else if force && !own.isEmpty {toast("该账号正在核对，请稍候")}
+        }
+        let ids=requested
         if ids.isEmpty{return}
         guard let p=Worker.job(["--menu"] + (align || one != nil ? ["--align"] : []) + ids) else {for id in ids {reports[id] = .failed(id,"未找到 Node 或数据组件")};return}
         configure(p)
@@ -273,7 +452,7 @@ private enum Worker {
         }
     }
     private func accept(_ report:Report,_ job:UUID){
-        guard jobs[job] != nil, owner[report.id]==job else{return}
+        guard (jobs[job] != nil || accountJobs[job] != nil), owner[report.id]==job else{return}
         owner.removeValue(forKey:report.id)
         if enabled.contains(where:{$0.id==report.id}) {
             lastAttempt[report.id]=Date()
@@ -309,7 +488,7 @@ private enum Worker {
     func setRewardAuto(_ id:String,_ on:Bool){
         var next=rewardAuto;next[id]=on;rewardAuto=next
         UserDefaults.standard.set(on,forKey:"autoClaim."+id)
-        if on {requestNotifications();rewardDue[id]=0;checkRewards(auto:true,ids:[id])}
+        if on {rewardDue[id]=0;if auto {requestNotifications();checkRewards(auto:true,ids:[id])}else{toast("手动模式已暂停自动领取")}}
     }
     private func replaceReward(_ item:RewardItem){
         let old=rewards.first(where:{$0.id==item.id})
@@ -320,14 +499,14 @@ private enum Worker {
         }
     }
     func ensureRewards(force:Bool=false){
-        guard !audit,rewardJob==nil else{return}
+        guard !audit,rewardJob==nil,(force || auto) else{return}
         if rewardLoaded && !force && now.timeIntervalSince(lastRewardAt)<300{return}
         checkRewards(auto:false,ids:rewardDefaults.map(\.id))
     }
     func claimReward(_ id:String){checkRewards(auto:false,ids:[id],claim:id)}
     func refreshRewards(_ id:String){checkRewards(auto:false,ids:[id])}
     private func checkRewards(auto:Bool,ids:[String],claim:String?=nil){
-        guard rewardJob==nil else{return}
+        guard !audit,rewardJob==nil,(!auto || self.auto) else{return}
         let target=ids.filter { id in rewardDefaults.contains { $0.id == id } }
         guard !target.isEmpty else{return}
         var args:[String]
@@ -378,9 +557,10 @@ private enum Worker {
     }
     func setGoogleAlerts(_ value:Bool){
         googleAlerts=value;UserDefaults.standard.set(value,forKey:"googleBenefitAlerts")
-        if value {requestNotifications();checkGoogle()}
+        if value {requestNotifications();if auto {checkGoogle()}}
     }
     func portal(_ key:String,path:String=""){
+        if managedOpen(key,path){return}
         guard let p=Worker.job(["open",key,path]) else {toast("未找到网页读取组件");return}
         configure(p)
         p.terminationHandler={ [weak self] proc in
@@ -389,6 +569,7 @@ private enum Worker {
         do {try p.run()}catch{toast("无法打开官网")}
     }
     func open(_ s:Source){
+        if (googleIDs.contains(s.id) || openaiIDs.contains(s.id)) && managedOpen(s.id){return}
         if let text=s.url, let u=URL(string:text){
             if s.browser, let p=Worker.job(["open",s.id]){
                 configure(p)
@@ -453,6 +634,47 @@ private struct Panel: View {
     }
     private var line:some View { Rectangle().fill(ink.rule).frame(height:1) }
     private var googleBusy:Bool {data.busy("google")}
+    private func accountsSection(_ group:String)->some View {
+        let google=group=="google",items=data.accounts.filter{$0.group==group}
+        let busy=data.busy(group)
+        return VStack(alignment:.leading,spacing:6){
+            HStack(spacing:6){
+                Text(google ? "Gemini / Google" : "ChatGPT / OpenAI").font(.system(size:14,weight:.semibold)).foregroundStyle(ink.heading)
+                Spacer()
+                Button("＋ 添加账号"){data.addAccount(group)}.controlSize(.small).disabled(items.contains{data.sessionState[$0.id]=="正在打开…"}).help("新建独立 Chrome 资料并打开官网，由你手动登录")
+            }
+            HStack{
+                Button {data.select(group,context:nil)}label:{Label("现有 Chrome",systemImage:data.current[group]==nil ? "checkmark.circle.fill" : "circle")}.buttonStyle(.plain).foregroundStyle(data.current[group]==nil ? ink.teal : ink.muted).disabled(busy)
+                Spacer()
+                if data.current[group]==nil {Button(busy ? "核对中…" : "核对"){data.checkAccount(group)}.controlSize(.small).disabled(busy)}
+            }
+            if data.current[group]==nil {accountRow(group)}
+            ForEach(items){item in
+                let chosen=data.current[group]==item.id
+                HStack(spacing:6){
+                    Button {data.loginAccount(item,showLogin:false)}label:{Label(item.label,systemImage:chosen ? "checkmark.circle.fill" : "circle").lineLimit(1).frame(maxWidth:110,alignment:.leading)}.buttonStyle(.plain).foregroundStyle(chosen ? ink.teal : ink.muted).disabled(busy && chosen)
+                    Button {data.renameID=item.id;data.nickname=item.alias ?? "";data.pendingRemove=nil} label:{Image(systemName:"pencil")}.buttonStyle(.plain).help("设置本机昵称")
+                    Text(data.sessionState[item.id] ?? "未打开").help(data.sessionState[item.id] ?? "未打开").lineLimit(1).truncationMode(.tail).font(.system(size:11)).foregroundStyle(ink.muted)
+                    Spacer(minLength:0)
+                    Button(data.opened(item) ? "登录" : "打开"){data.loginAccount(item)}.controlSize(.small).disabled(busy)
+                    if chosen && data.online(item){Button(busy ? "核对中…" : "核对"){data.checkAccount(group)}.controlSize(.small).disabled(busy)}
+                    if data.opened(item){Button {data.closeAccount(item)} label:{Image(systemName:"xmark.circle")}.buttonStyle(.plain).help("关闭此独立 Chrome，保留登录资料").disabled(busy)}
+                    else {Button {data.renameID=nil;data.pendingRemove=item.id} label:{Image(systemName:"trash")}.buttonStyle(.plain).help("移除独立资料…").disabled(busy)}
+                }.font(.system(size:12))
+                if data.renameID==item.id {
+                    HStack{
+                        TextField("本机昵称，勿填账号或密码",text:$data.nickname).onSubmit{data.rename(item)}
+                        Button("取消"){data.renameID=nil;data.nickname=""};Button("保存"){data.rename(item)}
+                    }.controlSize(.small)
+                }
+                if data.pendingRemove==item.id && !data.opened(item){
+                    Text("移除该独立账号，并将此窗口的所有本地浏览器资料移入废纸篓？不影响官网账号。")
+                        .font(.caption).foregroundStyle(ink.warning).fixedSize(horizontal:false,vertical:true)
+                    HStack{Button("取消"){data.pendingRemove=nil};Button("确认移除",role:.destructive){data.removeAccount(item)}}.controlSize(.small)
+                }
+            }
+        }.font(.system(size:12)).padding(.vertical,8)
+    }
     private func accountRow(_ group:String)->some View {
         let google=group=="google", r=data.groupReport(group)
         let contexts=r?.profileOptions ?? []
@@ -460,13 +682,17 @@ private struct Panel: View {
         let number=contexts.firstIndex(where:{$0==active}).map{String($0+1)}
         let label=google ? "Google" : "OpenAI"
         let info=data.reports["googleBenefits"]
-        let count=info?.accountCount.map{"可见 \($0) 个账号"} ?? "账号数未核实"
+        let count=info?.accountCount.map{"本连接可见 \($0) 个"} ?? "账号数未核实"
         let slots=Set((info?.accountSlots ?? [])+(r?.accountSlots ?? [])+[0]).sorted()
         let current=data.googleSlot ?? r?.slot ?? 0
         let profileText=number.map{"资料 "+$0+"/"+String(contexts.count)} ?? (contexts.isEmpty ? "当前窗口" : "选择资料")
         return HStack(spacing:6){
             Text(label).fontWeight(.medium).foregroundStyle(ink.heading)
-            if google { Text(count).foregroundStyle(ink.muted) }
+            if let item=data.selectedAccount(group){
+                Spacer();Text(item.label).lineLimit(1).foregroundStyle(ink.teal)
+                Button("管理"){data.scope = .sources}.controlSize(.small)
+            } else {
+                if google { Text(count).foregroundStyle(ink.muted) }
             Spacer(minLength:1)
             Menu {
                 Button("自动匹配账单窗口"){data.select(group,context:nil)}
@@ -485,6 +711,7 @@ private struct Panel: View {
             } label:{Text(profileText+(google ? (current==0 ? " · 默认" : " · 槽 \(current)") : ""))}
             .fixedSize().controlSize(.small).disabled(data.busy(group))
             .help("只列已连接且有相关页面的 Chrome 资料；资料数不是账号总数。多账号请分别打开对应的账单或权益页，再重新核对。选择只在本次运行有效。")
+            }
         }.font(.system(size:11.5)).padding(.vertical,5)
     }
     private func benefitLine(_ name:String,_ detail:String,_ action:String,_ key:String,_ highlighted:Bool=false,_ path:String="")->some View {
@@ -528,7 +755,7 @@ private struct Panel: View {
                     }
                     if let note=r?.note,!note.isEmpty {Text(note).font(.caption).foregroundStyle(ink.warning).padding(6)}
                 }else{
-                    benefitLine("Google One",r?.error ?? "正在核对会员权益…","官网","perks");line
+                    benefitLine("Google One",r?.error ?? (googleBusy ? "正在核对会员权益…" : "点「重新核对」读取会员权益"),"官网","perks");line
                     benefitLine("开发者计划","查看每月赠金、领取条件和结算账号","官网","dev")
                 }
             }else{
@@ -612,22 +839,28 @@ private struct Panel: View {
         if let row=r.rows?.first(where:{$0.label.contains("重置券")}) {return row.display+" · "+row.resetLabel(data.now)+"（不自动使用）"}
         return "当前未发现重置券"
     }
-    var body:some View {
-        VStack(spacing:0){
-            VStack(spacing:10){
-                HStack(spacing:10){
-                    Text("AI 剩余额度").font(.system(size:20,weight:.semibold)).foregroundStyle(ink.heading)
-                    Spacer()
+    private var topBar:some View {
+        HStack(spacing:7){
+            Text("AI 剩余额度").font(.system(size:18,weight:.semibold)).foregroundStyle(ink.heading).fixedSize()
+            Spacer(minLength:2)
+            Picker("刷新模式",selection:Binding(get:{data.auto},set:{v in if v != data.auto {data.toggleAuto()}})){
+                Text("自动").tag(true);Text("手动").tag(false)
+            }.pickerStyle(.segmented).labelsHidden().controlSize(.small).frame(width:100).help("手动模式不自动查询或领取，已发起的任务可继续完成")
+            Button{data.scope = .sources}label:{Image(systemName:"person.2").frame(width:22,height:24)}.buttonStyle(.plain).help("管理账号").accessibilityLabel("管理账号")
                     if !data.running.isEmpty { ProgressView().controlSize(.small).accessibilityLabel("正在刷新") }
                     Button(action:{data.manual()}){Image(systemName:"arrow.clockwise").frame(width:26,height:26).contentShape(Rectangle())}.buttonStyle(.plain).disabled(data.refreshDisabled).keyboardShortcut("r").help("刷新全部额度 ⌘R · 多个 Chrome 资料时短暂切到对应账单窗口").accessibilityLabel("刷新全部额度")
                     Menu {
-                        Button(data.auto ? "✓  自动刷新" : "自动刷新"){data.toggleAuto()}
                         Button(data.web ? "✓  读取 Chrome 网页额度" : "读取 Chrome 网页额度"){data.toggleWeb()}.disabled(!data.running.isEmpty)
                         Button(data.login ? "✓  登录时启动" : "登录时启动"){data.toggleLogin()}
                         Divider()
                         Button("退出 AI 额度"){NSApp.terminate(nil)}.keyboardShortcut("q")
                     } label: {Image(systemName:"gearshape").frame(width:22,height:26)}.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("设置与退出").accessibilityLabel("设置与退出")
-                }
+        }
+    }
+    var body:some View {
+        VStack(spacing:0){
+            VStack(spacing:10){
+                topBar
                 Picker("类别",selection:$data.scope){ForEach(Scope.allCases){s in Text(s.rawValue).tag(s)}}.labelsHidden().pickerStyle(.segmented).tint(Color(red:0.063,green:0.475,blue:0.42)).controlSize(.regular).onChange(of:data.scope){_,_ in data.expanded=false;if data.scope == .rewards {if data.googlePanel {data.showGoogle()} else {data.ensureRewards()}}}
             }.padding(.top,14).padding(.horizontal,18).padding(.bottom,12)
             line
@@ -642,12 +875,16 @@ private struct Panel: View {
                             if data.googlePanel {googleView} else {rewardsView}
                         } else if data.scope == .sources {
                             HStack {
-                                Text(data.web ? "网页读取自 Chrome 9222" : "网页读取已关闭").font(.system(size:12,weight:.medium))
+                                Text(data.web ? "网页账号 · 分开核对" : "网页读取已关闭").font(.system(size:12,weight:.medium))
                                 Spacer()
                                 Text("读到额度 \(data.active.count) 项").font(.system(size:12)).monospacedDigit()
                             }.padding(.vertical,11).foregroundStyle(ink.muted)
                             line
-                            if data.web {accountRow("google");accountRow("openai");line}
+                            if data.web {
+                                accountsSection("google");line;accountsSection("openai");line
+                                Text("每组只刷新选中账号。添加后在独立 Chrome 登录官网，再点核对。登录资料仅保存在本机。")
+                                    .font(.caption).foregroundStyle(ink.muted).fixedSize(horizontal:false,vertical:true).padding(.vertical,8);line
+                            } else {Button("开启网页读取以管理账号"){data.toggleWeb()}.padding(.vertical,10);line}
                             ForEach(data.catalog){s in connection(s);line}
                             Text("识别到客户端只代表本机装有该应用。请在这里打开的网页中登录，再点该行的刷新。不同入口不合计。")
                                 .font(.system(size:12)).foregroundStyle(ink.muted).padding(.vertical,12)
@@ -684,6 +921,7 @@ private struct Panel: View {
                             if data.web {Text("Google 赠金由多项云服务共用。订阅面额不是可用余额。")
                                 .font(.system(size:11.5)).foregroundStyle(ink.muted).fixedSize(horizontal:false,vertical:true).frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,11)}
                         } else {
+                        if data.scope == .web && data.web {accountRow("google");accountRow("openai");line}
                         ForEach(data.active){s in
                             if let r=data.reports[s.id]{section(s,r);line}
                         }
@@ -712,7 +950,7 @@ private struct Panel: View {
                     Text(data.web && data.auto ? "权益 / 账单 15 分钟" : "未自动检查")
                 } else if data.scope == .rewards {
                     Text(!data.rewardRunning.isEmpty ? "正在检查活动…" : (data.latestReward.map {"活动检查于 "+stamp($0,"HH:mm:ss")} ?? "暂无数据")).monospacedDigit();Spacer()
-                    Text(data.web ? "每 5 分钟 · 网页 15 分钟" : "每 5 分钟").help("自动开关开启后按各自的下次检查时间运行")
+                    Text(!data.auto ? "手动 · 暂停自动领取" : data.web ? "每 5 分钟 · 网页 15 分钟" : "每 5 分钟").help("自动开关开启后按各自的下次检查时间运行")
                 } else {
                     Text(data.running.isEmpty ? (data.latest.map {"检查于 "+stamp($0,"HH:mm:ss")} ?? "暂无数据") : "正在刷新…").monospacedDigit();Spacer()
                     Text(!data.auto ? "手动刷新" : data.web ? "每 5 分钟 · 网页 15 分钟" : "每 5 分钟").help("打开菜单时按需更新；未登录的来源降低检查频率")
@@ -870,6 +1108,7 @@ private struct Panel: View {
     private let popover=NSPopover(), monitor=Monitor()
     private var qaFolder:URL?
     func applicationDidFinishLaunching(_ notification:Notification){
+        signal(SIGPIPE,SIG_IGN)
         NSApp.setActivationPolicy(.accessory)
         item=NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength);item.autosaveName="AIQuotaMenuStatus"
         guard let b=item.button else {NSApp.terminate(nil);return}
@@ -950,6 +1189,7 @@ private struct Panel: View {
             b.cacheDisplay(in:b.bounds,to:rep);try? rep.representation(using:.png,properties:[:])?.write(to:folder.appendingPathComponent("status-button.png"),options:.atomic)
         }
         var report:[String:Any]=["detected":monitor.reports.compactMapValues{r in r.detected?.isEmpty==false ? r.detected : nil},"states":monitor.reports.mapValues{$0.error ?? "ok"},"statusVisible":item.isVisible,"statusTitle":b.title,"hasImage":b.image != nil,"popoverHeight":popover.contentSize.height,"statusFrame":NSStringFromRect(frame),"policy":NSApp.activationPolicy().rawValue,"popoverShown":popover.isShown,"windowVisible":v.window?.isVisible ?? false,"scope":monitor.scope.rawValue,"active":monitor.active.map(\.id),"other":monitor.pending.map(\.id),"width":v.bounds.width,"height":v.bounds.height,"loginEnabled":monitor.login,"time":stamp(Date(),"yyyy-MM-dd HH:mm:ss")]
+        report["automatic"]=monitor.auto;report["independentProfiles"]=monitor.accounts.count
         report["net"]=monitor.reports["openaiAPI"]?.net ?? "unknown"
         report["allowance"]=monitor.reports["openaiAPI"]?.allowance ?? "unknown"
         report["studio"]=monitor.reports["geminiAPI"]?.eligible ?? "unknown"

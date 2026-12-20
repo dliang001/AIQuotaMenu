@@ -156,6 +156,8 @@ export async function probePortal(call,key,url=portals[key]){
 }
 export function dollars(v){return typeof v==='string'&&/^(?:\d{1,8}|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$/.test(v)?'$'+Number(v.replaceAll(',','')).toFixed(2):null}
 export function describeBenefits({one,dev,perks,points,play,store,now=new Date()}){
+ // Navigation links alone are not proof of a signed-in membership.
+ if(!one&&!dev&&!perks&&!points)return {rows:[],stale:true,error:'未读到会员权益，请核对登录和页面状态'};
  const rows=[];
  const row=(label,value,target,action='查看',offer=false)=>rows.push({label,value,target,action,offer});
  const monthly=dev?.monthly||[];

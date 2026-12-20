@@ -1,4 +1,5 @@
 // Local read-only adapters. No shell, no token refresh, no cookies, no model calls.
+import {serveAccount} from './accounts.mjs';
 import {inspectGrants,parseGrants} from './grants.mjs';
 import {routeProfiles,profileIssue,ambiguous,openPortal,changed,slotIssue} from './profiles.mjs';
 import {portals,inspectBenefits,probePortal,googleBenefits,playPage,benefitPage,dollars} from './benefits.mjs';
@@ -506,10 +507,11 @@ async function googleGrant(){
 }
 const handlers={googleBenefits:()=>connected(googleBenefits),geminiAPI:googleGrant,openaiAPI:openaiGrant,codex:async()=>parseCodex(await exec('codex',['app-server','--stdio'],'codex')),agy:async()=>parseAgy(await exec('agy',['usage','--json'],'text',18000)),deepseek,grok,kimi,claude,
  gemini:()=>web('gemini',true),claudeWeb:()=>web('claudeWeb',true),chatgpt:()=>chatgptWeb(),grokWeb:()=>web('grokWeb',true),workbuddy:()=>web('workbuddy',true),kimiWeb:()=>web('kimiWeb',true),minimax:()=>web('minimax',true)};
-async function run(ids){
+async function run(ids,isolated=null,emit=row=>console.log(JSON.stringify(row))){
+ profiles=null;routeFailure=null;
  const selection={google:process.env.AQ_GOOGLE_CONTEXT,openai:process.env.AQ_OPENAI_CONTEXT};
  if(process.env.AQ_GOOGLE_SLOT!=null)selection.slot=Number(process.env.AQ_GOOGLE_SLOT);
- if(ids[0]==='open'&&Object.hasOwn(sites,ids[1])){const c=await connect();try{
+ if(ids[0]==='open'&&Object.hasOwn(sites,ids[1])){const c=isolated??await connect();try{
   const url=ids[1]==='benefit'?benefitPage(ids[2]):ids[1]==='play'?playPage(ids[2]):sites[ids[1]];
   if(['openaiAPI','overview','openaiPlan','chatgpt'].includes(ids[1]))return await openPortal(c.call,url,'openai',selection);
   if(['gemini','geminiAPI','play','benefit',...Object.keys(portals)].includes(ids[1]))return await openPortal(c.call,url,'google',selection);
@@ -519,7 +521,7 @@ async function run(ids){
  const manual=ids[0]==='--align';if(manual)ids.shift();
  const keys=[...new Set(ids.length?ids:Object.keys(handlers))].filter(id=>Object.hasOwn(handlers,id));
  if(keys.some(k=>['openaiAPI','chatgpt','geminiAPI','gemini','googleBenefits'].includes(k))){
-  try{profiles=await routeProfiles(await connect(),keys,manual,selection)}catch(e){routeFailure=e}
+  try{profiles=await routeProfiles(isolated??await connect(),keys,manual,selection)}catch(e){routeFailure=e}
  }
  try{await Promise.all(keys.map(async id=>{
   let a;try{a=await handlers[id]()}catch(e){a={error:cleanError.has(e.message)?e.message:e.name==='TimeoutError'?'查询超时':'接口暂不可用'}}
@@ -532,10 +534,14 @@ async function run(ids){
      if(p.slot>0&&!p.error&&(!a.rows?.length||a.stale))a.error=slotIssue;
     }
    }
-  const detected=discover(id);console.log(JSON.stringify({id,checkedAt:now(),detected,...a}));
+  const detected=discover(id);emit({id,checkedAt:now(),detected,...a});
  }));}finally{await profiles?.close()}
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
+ if(process.argv[2]==='--account'){
+  serveAccount(process.argv[3],process.argv[4],run).catch(()=>process.exit(1));
+ }else{
  process.on('SIGTERM',()=>{for(const p of children){if(p.pid)try{process.kill(-p.pid,'SIGTERM')}catch{}}process.exit(0)});
  run(process.argv.slice(2)).catch(()=>{process.exitCode=1});
+ }
 }
