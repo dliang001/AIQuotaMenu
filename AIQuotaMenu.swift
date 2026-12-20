@@ -42,9 +42,7 @@ private struct Metric: Decodable {
     var display: String {
         if amountLeft != nil, let value {return value}
         guard let n = percent else { return value ?? "—" }
-        if n > 0 && n < 1 { return "<1%" }
-        if n < 100 && n > 99 { return ">99%" }
-        return "\(Int(n.rounded()))%"
+        return Level.percentText(n)
     }
     func expired(_ date: Date) -> Bool {
         if let endDate { return endDate < stamp(date,"yyyy-MM-dd") }
@@ -582,36 +580,122 @@ private struct AccountMessage:Decodable {
         }
     }
 }
+// 余光 • Qingbi palette, native type and tabular values. Hue is reserved for
+// remaining capacity, not service identity, usage breakdown or unverified data.
+private func rgb(_ hex:Int)->Color {
+    Color(.sRGB,red:Double((hex>>16)&255)/255,green:Double((hex>>8)&255)/255,blue:Double(hex&255)/255)
+}
+private enum Level:CaseIterable {
+    case ample,normal,low,critical
+    static func classify(_ n:Double?,inactive:Bool=false)->Level? {
+        guard !inactive,let n,n.isFinite,(0...100).contains(n) else{return nil}
+        // Same rounding as the number on screen; tiny positive balances remain <1%.
+        switch n.rounded(){case 80...:return .ample;case 50...:return .normal;case 20...:return .low;default:return .critical}
+    }
+    var label:String {switch self{case .ample:return "充足";case .normal:return "正常";case .low:return "偏低";case .critical:return "紧张"}}
+    var range:String {switch self{case .ample:return "80–100%";case .normal:return "50–79%";case .low:return "20–49%";case .critical:return "<20%"}}
+    static func percentText(_ value:Double)->String {
+        if value>0 && value<1 {return "<1%"}
+        if value>99 && value<100 {return ">99%"}
+        return "\(Int(value.rounded()))%"
+    }
+}
 private struct Ink {
     let dark:Bool
-    var primary: Color {dark ? Color(red:0.92,green:0.97,blue:0.96) : Color(red:0.078,green:0.188,blue:0.173)}
-    var muted: Color {dark ? Color(red:0.71,green:0.79,blue:0.77) : Color(red:0.26,green:0.37,blue:0.36)}
-    var teal: Color {dark ? Color(red:0.435,green:0.761,blue:0.69) : Color(red:0.063,green:0.475,blue:0.42)}
-    var heading: Color {dark ? primary : Color(red:0.043,green:0.31,blue:0.29)}
-    var surface: Color {dark ? Color(red:0.105,green:0.14,blue:0.14) : Color(red:0.976,green:0.986,blue:0.985)}
-    var rule: Color {dark ? Color.white.opacity(0.14) : Color(red:0.81,green:0.88,blue:0.86)}
-    var warning: Color {dark ? Color(red:0.96,green:0.76,blue:0.36) : Color(red:0.54,green:0.32,blue:0.03)}
+    var primary:Color {rgb(dark ? 0xECF6F3 : 0x14302C)}
+    var muted:Color {rgb(dark ? 0xA8BFBB : 0x47645F)}
+    var teal:Color {rgb(dark ? 0x79D4C3 : 0x10796B)}
+    var selection:Color {rgb(0x0B7064)}
+    var stale:Color {rgb(dark ? 0xAFB7B9 : 0x626D70)}
+    var heading:Color {dark ? primary : rgb(0x0B4F4A)}
+    var surface:Color {rgb(dark ? 0x1B2424 : 0xF9FBFB)}
+    var chrome:Color {rgb(dark ? 0x1E2C2B : 0xEDF6F4)}
+    var track:Color {rgb(dark ? 0x354545 : 0xDDE8E6)}
+    var rule:Color {rgb(dark ? 0x384745 : 0xD2E1DE)}
+    var warning:Color {tone(.low)}
+    func tone(_ level:Level?,bar:Bool=false)->Color {
+        switch level {
+        case .ample: return rgb(dark ? 0x67D2B6 : (bar ? 0x10796B : 0x0C7465))
+        case .normal: return rgb(dark ? 0x80B8FF : (bar ? 0x2877C6 : 0x2363AA))
+        case .low: return rgb(dark ? 0xF3BD63 : (bar ? 0xB57007 : 0x975800))
+        case .critical: return rgb(dark ? 0xFF8782 : (bar ? 0xD04340 : 0xB93639))
+        case nil: return stale
+        }
+    }
+}
+private struct Horizon:View {
+    var body:some View {
+        Canvas {ctx,size in
+            let scale=min(size.width,size.height)/32
+            ctx.scaleBy(x:scale,y:scale)
+            ctx.fill(Path(roundedRect:CGRect(x:0,y:0,width:32,height:32),cornerRadius:9),with:.color(rgb(0x0B4F4A)))
+            let sun=Path(ellipseIn:CGRect(x:10,y:7,width:12,height:12))
+            ctx.fill(sun,with:.color(rgb(0xF1BE53)))
+            var water=Path();water.move(to:CGPoint(x:4,y:17));water.addCurve(to:CGPoint(x:28,y:14),control1:CGPoint(x:12,y:22),control2:CGPoint(x:20,y:10))
+            let style=StrokeStyle(lineWidth:2.2,lineCap:.round)
+            ctx.stroke(water,with:.color(rgb(0x0B4F4A)),style:StrokeStyle(lineWidth:6))
+            ctx.stroke(water,with:.color(rgb(0xE7F7F3)),style:style)
+            var ripple=Path();ripple.move(to:CGPoint(x:8,y:23));ripple.addCurve(to:CGPoint(x:24,y:19),control1:CGPoint(x:15,y:25),control2:CGPoint(x:17,y:18))
+            ctx.stroke(ripple,with:.color(rgb(0x6FC2B0)),style:style)
+        }.accessibilityHidden(true)
+    }
+}
+private struct LevelGuide:View {
+    let ink:Ink
+    var body:some View {
+        HStack(spacing:0){
+            Text("剩余").fontWeight(.medium).foregroundStyle(ink.muted).fixedSize()
+            Spacer(minLength:6)
+            ForEach(Level.allCases,id:\.self){level in
+                if level != .ample {Spacer(minLength:4)}
+                HStack(spacing:4){
+                    Circle().fill(ink.tone(level,bar:true)).frame(width:7,height:7).accessibilityHidden(true)
+                    Text(level.label).fontWeight(.medium).foregroundStyle(ink.tone(level))
+                    Text(level.range).monospacedDigit().foregroundStyle(ink.muted)
+                }.accessibilityElement(children:.combine).fixedSize()
+            }
+        }.font(.system(size:11)).frame(maxWidth:.infinity).help("按显示的剩余百分比分档。灰色为旧数据或待核实，已用明细不分档。")
+    }
+}
+private struct LevelBar:View {
+    let percent:Double?,level:Level?,ink:Ink
+    var body:some View {
+        GeometryReader {g in
+            ZStack(alignment:.leading){
+                Capsule().fill(ink.track)
+                if let n=percent,n>0,n<=100 {
+                    Capsule().fill(ink.tone(level,bar:true)).frame(width:min(g.size.width,max(1,g.size.width*n/100)))
+                }
+            }
+        }.frame(height:7).accessibilityHidden(true)
+    }
 }
 private struct QuotaLine:View {
     let row:Metric, now:Date, old:Bool, ink:Ink
     var body:some View {
-        let expired=row.expired(now)
-        let bad=(row.percent ?? 100) <= 15 || row.negative == true
-        let color=old || expired ? ink.muted : bad ? ink.warning : ink.primary
+        let expired=row.expired(now) || row.unavailable==true
+        let n=expired ? nil : row.percent
+        let level=Level.classify(n,inactive:old)
+        let color=old || expired ? ink.stale : row.negative==true ? ink.tone(.critical) : n==nil ? ink.primary : ink.tone(level)
         let reset=row.resetLabel(now)
+        let tag=expired ? "待核实" : old ? "旧数据" : n==0 ? "已用完" : (level?.label ?? "")
+        let value=expired ? "—" : row.display
+        let description=[row.label,tag,expired ? "" : "剩余"+value,reset].filter{!$0.isEmpty}.joined(separator:"，")
         HStack(spacing:8){
-            Text(row.label).font(.system(size:12.5)).lineLimit(1).minimumScaleFactor(0.85).frame(width:126,alignment:.leading).help(row.label)
-            if let n=row.percent {
-                GeometryReader { g in
-                    ZStack(alignment:.leading){
-                        Capsule().fill(ink.rule)
-                        if !expired && n>0 { Capsule().fill(old ? ink.muted : bad ? Color(red:0.85,green:0.627,blue:0.169) : ink.teal).frame(width:max(1,g.size.width*min(100,n)/100)) }
-                    }
-                }.frame(height:6)
-            } else {Spacer()}
-            Text(expired ? "—" : row.display).font(.system(size:14,weight:.semibold)).monospacedDigit().foregroundStyle(color).frame(minWidth:44,alignment:.trailing)
-            if !reset.isEmpty { Text(reset).font(.system(size:11.5)).monospacedDigit().foregroundStyle(ink.muted).frame(width:108,alignment:.trailing).lineLimit(1).minimumScaleFactor(0.8).help(reset) }
-        }.frame(minHeight:20).accessibilityElement(children:.ignore).accessibilityLabel("\(row.label)，\(expired ? "待确认" : "剩余"+row.display)，\(reset)")
+            Text(row.label).font(.system(size:12.5)).lineLimit(2).fixedSize(horizontal:false,vertical:true).frame(width:128,alignment:.leading)
+            if row.percent != nil {
+                LevelBar(percent:n,level:level,ink:ink)
+                HStack(spacing:2){
+                    if level == .critical {Image(systemName:n==0 ? "minus.circle.fill" : "exclamationmark.triangle.fill").font(.system(size:10))}
+                    Text(value).font(.system(size:14,weight:.semibold)).monospacedDigit()
+                }.foregroundStyle(color).frame(width:56,alignment:.trailing).lineLimit(1)
+            } else {
+                Spacer(minLength:0)
+                Text(value).font(.system(size:14,weight:.semibold)).monospacedDigit().foregroundStyle(color).lineLimit(2)
+            }
+            Text(reset.isEmpty ? (n==0 ? "已用完" : "") : reset).font(.system(size:11.5)).monospacedDigit().foregroundStyle(ink.muted)
+                .lineLimit(2).multilineTextAlignment(.trailing).fixedSize(horizontal:false,vertical:true).frame(width:112,alignment:.trailing)
+        }.frame(minHeight:21).contentShape(Rectangle()).help(description).accessibilityElement(children:.ignore).accessibilityLabel(description)
     }
 }
 private struct Panel: View {
@@ -621,14 +705,14 @@ private struct Panel: View {
     private var ink:Ink { Ink(dark:scheme == .dark) }
     private var visibleHeight:CGFloat {
         switch data.scope {
-        case .all: return min(panelHeight,594)
-        case .web: return min(panelHeight,data.web ? 560 : 260)
+        case .all: return min(panelHeight,manualStart ? 372 : 644)
+        case .web: return min(panelHeight,data.web ? 644 : 260)
         case .rewards: return min(panelHeight,586)
         case .sources: return min(panelHeight,570)
-        case .agent: return min(panelHeight,548)
+        case .agent: return min(panelHeight,600)
         case .api:
             let more = data.active.filter{$0.grant}.reduce(0){ $0 + max(0,(data.reports[$1.id]?.rows?.count ?? 1)-1) }
-            let base:CGFloat = data.web ? (data.active.filter{$0.grant}.count==2 ? 550 : 505) : 268
+            let base:CGFloat = data.web ? (data.active.filter{$0.grant}.count==2 ? 644 : 612) : 268
             return min(panelHeight,base+CGFloat(more)*84)
         }
     }
@@ -839,16 +923,41 @@ private struct Panel: View {
         if let row=r.rows?.first(where:{$0.label.contains("重置券")}) {return row.display+" · "+row.resetLabel(data.now)+"（不自动使用）"}
         return "当前未发现重置券"
     }
+    private var manualStart:Bool {data.scope == .all && !data.auto && data.reports.isEmpty && data.running.isEmpty}
+    private var showGuide:Bool {
+        guard [.all,.agent,.web,.api].contains(data.scope) else{return false}
+        return data.active.contains{source in data.reports[source.id]?.rows?.contains{$0.percent != nil && $0.unavailable != true} == true}
+    }
+    private var startPanel:some View {
+        VStack(spacing:12){
+            Image(systemName:"gauge.with.dots.needle.0percent").font(.system(size:34,weight:.light)).foregroundStyle(ink.teal).accessibilityHidden(true)
+            Text("尚未读取额度").font(.system(size:18,weight:.semibold)).foregroundStyle(ink.heading)
+            Text("手动模式已开启。刷新只查询额度，不会领取权益。")
+                .font(.system(size:12)).foregroundStyle(ink.muted).multilineTextAlignment(.center).fixedSize(horizontal:false,vertical:true)
+            HStack(spacing:16){
+                Button{data.manual()}label:{Label("刷新额度  ⌘R",systemImage:"arrow.clockwise").padding(.horizontal,6)}.buttonStyle(.borderedProminent).tint(ink.selection).disabled(data.refreshDisabled)
+                Button("管理账号"){data.scope = .sources}.buttonStyle(.plain).foregroundStyle(ink.teal)
+            }.padding(.top,4)
+            line.padding(.top,12)
+            LevelGuide(ink:ink)
+        }.frame(maxWidth:.infinity).padding(.vertical,28)
+    }
     private var topBar:some View {
-        HStack(spacing:7){
-            Text("AI 剩余额度").font(.system(size:18,weight:.semibold)).foregroundStyle(ink.heading).fixedSize()
-            Spacer(minLength:2)
+        HStack(spacing:8){
+            Horizon().frame(width:28,height:28)
+            Text("余光").font(.system(size:19,weight:.semibold)).tracking(1).foregroundStyle(ink.heading).fixedSize()
+            Text("AI 额度").font(.system(size:12,weight:.medium)).foregroundStyle(ink.muted).fixedSize()
+            Spacer(minLength:0)
             Picker("刷新模式",selection:Binding(get:{data.auto},set:{v in if v != data.auto {data.toggleAuto()}})){
                 Text("自动").tag(true);Text("手动").tag(false)
-            }.pickerStyle(.segmented).labelsHidden().controlSize(.small).frame(width:100).help("手动模式不自动查询或领取，已发起的任务可继续完成")
-            Button{data.scope = .sources}label:{Image(systemName:"person.2").frame(width:22,height:24)}.buttonStyle(.plain).help("管理账号").accessibilityLabel("管理账号")
-                    if !data.running.isEmpty { ProgressView().controlSize(.small).accessibilityLabel("正在刷新") }
-                    Button(action:{data.manual()}){Image(systemName:"arrow.clockwise").frame(width:26,height:26).contentShape(Rectangle())}.buttonStyle(.plain).disabled(data.refreshDisabled).keyboardShortcut("r").help("刷新全部额度 ⌘R · 多个 Chrome 资料时短暂切到对应账单窗口").accessibilityLabel("刷新全部额度")
+            }.pickerStyle(.segmented).labelsHidden().controlSize(.small).frame(width:100).tint(ink.selection).help("手动模式不自动查询或领取，已发起的任务可继续完成")
+            Button{data.scope = .sources}label:{Image(systemName:"person.2").frame(width:26,height:26).contentShape(Rectangle())}.buttonStyle(.plain).help("管理账号").accessibilityLabel("管理账号")
+            Button(action:{data.manual()}){
+                ZStack {
+                    if data.running.isEmpty {Image(systemName:"arrow.clockwise")}
+                    else {ProgressView().controlSize(.small)}
+                }.frame(width:26,height:26).contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(data.refreshDisabled).keyboardShortcut("r").help("刷新全部额度 ⌘R · 多个 Chrome 资料时短暂切到对应账单窗口").accessibilityLabel(data.running.isEmpty ? "刷新全部额度" : "正在刷新")
                     Menu {
                         Button(data.web ? "✓  读取 Chrome 网页额度" : "读取 Chrome 网页额度"){data.toggleWeb()}.disabled(!data.running.isEmpty)
                         Button(data.login ? "✓  登录时启动" : "登录时启动"){data.toggleLogin()}
@@ -861,14 +970,16 @@ private struct Panel: View {
         VStack(spacing:0){
             VStack(spacing:10){
                 topBar
-                Picker("类别",selection:$data.scope){ForEach(Scope.allCases){s in Text(s.rawValue).tag(s)}}.labelsHidden().pickerStyle(.segmented).tint(Color(red:0.063,green:0.475,blue:0.42)).controlSize(.regular).onChange(of:data.scope){_,_ in data.expanded=false;if data.scope == .rewards {if data.googlePanel {data.showGoogle()} else {data.ensureRewards()}}}
-            }.padding(.top,14).padding(.horizontal,18).padding(.bottom,12)
+                Picker("类别",selection:$data.scope){ForEach(Scope.allCases){s in Text(s.rawValue).tag(s)}}.labelsHidden().pickerStyle(.segmented).tint(ink.selection).controlSize(.regular).onChange(of:data.scope){_,_ in data.expanded=false;if data.scope == .rewards {if data.googlePanel {data.showGoogle()} else {data.ensureRewards()}}}
+            }.padding(.top,12).padding(.horizontal,18).padding(.bottom,12).background(ink.chrome)
             line
+            if showGuide {LevelGuide(ink:ink).padding(.horizontal,18).padding(.vertical,8);line}
             ScrollViewReader { reader in
                 ScrollView(.vertical){
                     VStack(spacing:0){
                         Color.clear.frame(height:1).id("top")
-                        if data.scope == .rewards {
+                        if manualStart {startPanel}
+                        else if data.scope == .rewards {
                             Picker("领取方式",selection:$data.googlePanel){Text("Google 权益").tag(true);Text("签到与活动").tag(false)}
                                 .labelsHidden().pickerStyle(.segmented).controlSize(.small).padding(.top,10)
                                 .onChange(of:data.googlePanel){_,google in if google {data.showGoogle()}else{data.ensureRewards()}}
@@ -952,21 +1063,24 @@ private struct Panel: View {
                     Text(!data.rewardRunning.isEmpty ? "正在检查活动…" : (data.latestReward.map {"活动检查于 "+stamp($0,"HH:mm:ss")} ?? "暂无数据")).monospacedDigit();Spacer()
                     Text(!data.auto ? "手动 · 暂停自动领取" : data.web ? "每 5 分钟 · 网页 15 分钟" : "每 5 分钟").help("自动开关开启后按各自的下次检查时间运行")
                 } else {
-                    Text(data.running.isEmpty ? (data.latest.map {"检查于 "+stamp($0,"HH:mm:ss")} ?? "暂无数据") : "正在刷新…").monospacedDigit();Spacer()
+                    Text(data.running.isEmpty ? (data.latest.map {"检查于 "+stamp($0,"HH:mm:ss")} ?? (data.auto ? "暂无数据" : "等待刷新")) : "正在刷新…").monospacedDigit();Spacer()
                     Text(!data.auto ? "手动刷新" : data.web ? "每 5 分钟 · 网页 15 分钟" : "每 5 分钟").help("打开菜单时按需更新；未登录的来源降低检查频率")
                 }
-            }.font(.system(size:11.5)).foregroundStyle(ink.muted).padding(.horizontal,18).frame(height:36)
-        }.frame(width:410,height:visibleHeight).foregroundStyle(ink.primary).background(ink.surface).tint(ink.teal)
+            }.font(.system(size:11.5)).foregroundStyle(ink.muted).padding(.horizontal,18).frame(height:34).background(ink.chrome)
+        }.frame(width:448,height:visibleHeight).foregroundStyle(ink.primary).background(ink.surface).tint(ink.teal)
     }
     private func section(_ s:Source,_ r:Report)->some View {
         let old=r.old(data.now,s)
         return VStack(alignment:.leading,spacing:5){
             HStack(spacing:6){
                 Text(s.name).font(.system(size:15,weight:.semibold)).foregroundStyle(ink.heading).fixedSize()
-                Text(s.scope.rawValue).foregroundStyle(ink.muted).font(.system(size:11.5,weight:.medium)).fixedSize()
+                if data.scope == .all {
+                    Text(s.scope.rawValue).font(.system(size:11,weight:.medium)).foregroundStyle(ink.muted).padding(.horizontal,5).padding(.vertical,2).background(ink.chrome,in:RoundedRectangle(cornerRadius:4)).fixedSize()
+                }
                 Spacer(minLength:2)
                 if old { Text(r.previousWindow==true ? "上次核对" : s.grant && r.stale==true ? "账单快照" : "旧数据").font(.system(size:11.5)).foregroundStyle(ink.warning) }
                 else if let sub=r.sub,!sub.isEmpty {Text(sub).font(.system(size:11.5)).foregroundStyle(ink.muted).lineLimit(1).truncationMode(.middle).help(sub)}
+                Rectangle().fill(ink.rule).frame(width:1,height:10).accessibilityHidden(true)
                 Text(stamp(r.date)).monospacedDigit().font(.system(size:11)).foregroundStyle(ink.muted).fixedSize()
                 if s.grant && data.scope == .api {
                     Button {data.refresh(force:true,one:s.id)} label:{Image(systemName:"arrow.clockwise").font(.system(size:12)).frame(width:20,height:20).contentShape(Rectangle())}.buttonStyle(.plain).disabled(data.running.contains(s.id)).foregroundStyle(ink.teal).help("刷新月赠金")
@@ -984,7 +1098,7 @@ private struct Panel: View {
                     }
                 } else if s.id=="deepseek" {
                     HStack(spacing:22){ForEach(rows.indices,id:\.self){i in
-                        HStack(alignment:.firstTextBaseline,spacing:6){Text(rows[i].label).foregroundStyle(ink.muted).font(.system(size:12));Text(rows[i].display).font(.system(size:16,weight:.semibold)).monospacedDigit().foregroundStyle(rows[i].negative==true ? ink.warning : ink.primary)}
+                        HStack(alignment:.firstTextBaseline,spacing:6){Text(rows[i].label).foregroundStyle(ink.muted).font(.system(size:12));Text(rows[i].display).font(.system(size:16,weight:.semibold)).monospacedDigit().foregroundStyle(old ? ink.muted : rows[i].negative==true ? ink.tone(.critical) : ink.primary)}
                     }}
                 } else {ForEach(rows.indices,id:\.self){i in QuotaLine(row:rows[i],now:data.now,old:old,ink:ink)}}
             }
@@ -1005,18 +1119,26 @@ private struct Panel: View {
             Text("API 净余额").font(.system(size:12.5,weight:.medium))
             Spacer()
             Text(r.net ?? "待核实").monospacedDigit().font(.system(size:r.net==nil ? 12.5 : 17,weight:.semibold))
-                .foregroundStyle(r.previousWindow==true || r.net==nil ? ink.muted : r.net?.hasPrefix("-")==true ? ink.warning : ink.teal)
+                .foregroundStyle(r.previousWindow==true || r.stale==true || r.net==nil || data.now.timeIntervalSince(r.date)>975 ? ink.muted : r.net?.hasPrefix("-")==true ? ink.tone(.critical) : ink.primary)
             Button{data.portal("overview")}label:{Image(systemName:"arrow.up.right").frame(width:18,height:18)}.buttonStyle(.plain).foregroundStyle(ink.teal).help("查看 Billing Overview · 不含礼品卡钱包")
         }
     }
     private func grantLine(_ row:Metric,old:Bool)->some View {
-        let expired=row.expired(data.now), n=row.percent ?? 0
+        let expired=row.expired(data.now), n=row.percent
         let blocked = expired || row.unavailable == true
-        let color=old || blocked ? ink.muted : n<=15 ? ink.warning : ink.teal
-        return VStack(alignment:.leading,spacing:5){
+        let level=Level.classify(n,inactive:old || blocked)
+        let color=ink.tone(level)
+        return VStack(alignment:.leading,spacing:6){
             HStack(alignment:.firstTextBaseline){
                 Text(row.label).font(.system(size:12.5))
-                Spacer()
+                if let n,!blocked {
+                    let state=old ? "旧数据" : (n==0 ? "已用完" : level?.label ?? "待核实")
+                    HStack(spacing:3){
+                        if level == .critical {Image(systemName:n==0 ? "minus.circle.fill" : "exclamationmark.triangle.fill").font(.system(size:10))}
+                        Text(Level.percentText(n)).monospacedDigit().font(.system(size:12,weight:.semibold))
+                    }.foregroundStyle(color).fixedSize().help(state).accessibilityElement(children:.ignore).accessibilityLabel(state+"，剩余"+Level.percentText(n))
+                }
+                Spacer(minLength:2)
                 if expired { Text("待核对").foregroundStyle(ink.muted) }
                 else {
                     HStack(alignment:.firstTextBaseline,spacing:5){
@@ -1025,12 +1147,7 @@ private struct Panel: View {
                     }.monospacedDigit().lineLimit(1)
                 }
             }
-            GeometryReader { g in
-                ZStack(alignment:.leading){
-                    Capsule().fill(ink.rule)
-                    if !expired && n>0 {Capsule().fill(color).frame(width:max(1,g.size.width*min(n,100)/100))}
-                }
-            }.frame(height:5)
+            if n != nil && !blocked {LevelBar(percent:n,level:level,ink:ink)}
             if data.scope == .api && !expired {
                 HStack{
                     if row.unavailable == true, let status=row.grantStatus {Text(status)}
@@ -1113,19 +1230,21 @@ private struct Panel: View {
         item=NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength);item.autosaveName="AIQuotaMenuStatus"
         guard let b=item.button else {NSApp.terminate(nil);return}
         b.image=NSImage(systemSymbolName:"gauge.with.dots.needle.50percent",accessibilityDescription:"额度")
-        b.image?.isTemplate=true;b.imagePosition = .imageLeading;b.title=" AI";b.font = .systemFont(ofSize:12,weight:.semibold);b.toolTip="AI 额度 · 点击查看剩余用量";b.setAccessibilityLabel("AI 额度")
+        b.image?.isTemplate=true;b.imagePosition = .imageLeading;b.title=" AI";b.font = .systemFont(ofSize:12,weight:.semibold);b.toolTip="余光 · 查看 AI 剩余额度";b.setAccessibilityLabel("余光 · AI 额度")
         b.target=self;b.action = #selector(toggle)
-        let h=min(594,max(360,(NSScreen.main?.visibleFrame.height ?? 720)-52))
+        let h=min(644,max(360,(NSScreen.main?.visibleFrame.height ?? 720)-52))
         popover.behavior = .transient;popover.animates=false;popover.delegate=self
         let controller=NSHostingController(rootView:Panel(data:monitor,panelHeight:h))
         controller.sizingOptions=[.preferredContentSize, .intrinsicContentSize]
-        popover.contentViewController=controller;popover.contentSize=NSSize(width:410,height:min(594,h))
+        popover.contentViewController=controller;popover.contentSize=NSSize(width:448,height:min(monitor.auto ? 644 : 372,h))
         NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(wake),name:NSWorkspace.didWakeNotification,object:nil)
         monitor.begin()
-        if CommandLine.arguments.contains("--verify-menu") || monitor.audit {
-            qaFolder=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("AIQuotaMenu/build/verification")
+        if CommandLine.arguments.contains("--verify-menu") || monitor.audit || CommandLine.arguments.contains("--verify-layout") {
+            let folder=CommandLine.arguments.contains("--verify-layout") ? "AIQuotaMenu/build/layout" : "AIQuotaMenu/build/verification"
+            qaFolder=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(folder)
             if let dest=qaFolder {try? FileManager.default.createDirectory(at:dest,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])}
-            verify(0)
+            // In manual mode no network jobs delay QA until the status button is mounted.
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.8){self.verify(0)}
         }
     }
     @objc private func wake(){monitor.tick()}
@@ -1140,7 +1259,10 @@ private struct Panel: View {
         if !monitor.running.isEmpty && n<136 {DispatchQueue.main.asyncAfter(deadline:.now()+0.5){self.verify(n+1)};return}
         // Keep the real popover open through QA tab changes if another window takes focus.
         popover.behavior = .applicationDefined
-        if !popover.isShown {item.button?.performClick(nil)}
+        if !popover.isShown {toggle()}
+        if !popover.isShown && n<144 {
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.4){self.verify(n+1)};return
+        }
         DispatchQueue.main.asyncAfter(deadline:.now()+0.75){
             self.save("overview");self.monitor.scope = .sources
             DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
@@ -1154,7 +1276,7 @@ private struct Panel: View {
                         self.monitor.googlePanel=true;self.monitor.scope = .rewards
                         DispatchQueue.main.asyncAfter(deadline:.now()+0.65){
                             self.save("benefits-light")
-                            if self.monitor.audit {self.finishAudit();return}
+                            if self.monitor.audit || CommandLine.arguments.contains("--verify-layout") {self.finishAudit();return}
                             self.monitor.ensureRewards(force:true);self.verifyRewards(0)
                         }
                     }

@@ -5,8 +5,8 @@
 <key>CFBundleDisplayName</key><string>AI 额度</string>
 <key>CFBundleName</key><string>AIQuotaMenu</string>
 <key>CFBundleExecutable</key><string>AIQuotaMenu</string>
-<key>CFBundleShortVersionString</key><string>1.8</string>
-<key>CFBundleVersion</key><string>9</string>
+<key>CFBundleShortVersionString</key><string>1.9</string>
+<key>CFBundleVersion</key><string>10</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
