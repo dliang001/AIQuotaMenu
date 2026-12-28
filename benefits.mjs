@@ -1,4 +1,6 @@
 // Only official, rendered pages. No auth storage, private APIs, billing changes or redemption.
+import {civilDate} from './grants.mjs';
+import {resetHint} from './deadlines.mjs';
 export const portals=Object.freeze({
  studio:'https://aistudio.google.com/billing',dev:'https://me.developers.google.com/benefits',
  one:'https://one.google.com/',perks:'https://one.google.com/benefits',points:'https://one.google.com/ai/activity',
@@ -10,7 +12,8 @@ export function playPage(path){return typeof path==='string'&&/^\/benefits\/[a-f
 // Serialized to Chrome. Only enums, allowlisted offer paths, numeric amounts and period labels leave the target.
 export function inspectBenefits(key,url){
  const expected=new URL(url);
- if(location.origin!==expected.origin)return location.hostname==='accounts.google.com'?{login:true}:null;
+ if(location.origin!==expected.origin)return ['accounts.google.com','auth.openai.com','accounts.openai.com'].includes(location.hostname)?{login:true}:null;
+ if(/just a moment|security verification|security check|正在验证/i.test(document.title))return {challenge:true};
  if(location.pathname.replace(/^\/u\/\d+(?=\/|$)/,'').replace(/\/$/,'')!==expected.pathname.replace(/\/$/,'')||!document.body)return null;
  const text=document.body.innerText||'',norm=s=>String(s||'').trim().replace(/\s+/g,' ');
  const lines=text.split('\n').map(norm).filter(Boolean);
@@ -51,7 +54,9 @@ export function inspectBenefits(key,url){
    if(total){
     const month=t.match(/(?:^|\n)\s*((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* ['’]\d{2})\s*(?=\n|$)/i)?.[1];
     const offer=actions(node).some(a=>claim.test(a)||/^(?:claim(?: credits)?|redeem(?: credits)?|领取|兑换)$/i.test(a));
-    monthly.push({month,total,balance,offer});
+    // Never use the batch name or the subscription renewal as the grant expiry.
+    const expiry=t.split('\n').map(norm).map(l=>l.match(/^(?:expires?(?: on)?|expiry date|截止日期|到期日期|有效期至)\s*[:：]?\s*([A-Za-z0-9年/月日, -]{6,30})$/i)?.[1]).filter(Boolean);
+    monthly.push({month,total,balance,offer,...(expiry.length===1?{expiry:expiry[0]}:{})});
    }else if(/Google Cloud annual credit$/i.test(title))annual=balance;
    else if(/Gen AI Developer Credit$/i.test(title))special=balance;
    else if(/Cloud credit bonus/i.test(title)&&/certification/i.test(t))cert=true;
@@ -67,7 +72,11 @@ export function inspectBenefits(key,url){
  }
  if(key==='points'&&/AI credits activity|AI (?:点数|积分)活动/i.test(text)){
   const hit=lines.map((l,i)=>/^AI (credits|积分|点数)$/i.test(l)?lines[i+1]:'').filter(x=>/^(?:\d{1,8}|\d{1,3}(?:,\d{3})+)$/.test(x));
-  if(hit.length===1)return {points:hit[0]};
+  if(hit.length===1){
+   const i=lines.findIndex((l,n)=>/^AI (credits|积分|点数)$/i.test(l)&&lines[n+1]===hit[0]);
+   const hint=lines[i+2]||'';
+   return {points:hit[0],...(/^(?:resets?\b|(?:下次)?重置)/i.test(hint)&&hint.length<=60&&!/@|https?:|\d{8}/i.test(hint)?{resetLine:hint}:{})};
+  }
  }
  if(key==='perks'&&/Your current benefits|您当前的权益|你的当前权益/i.test(text)){
   const count=lines.map(l=>l.match(/^(\d{1,3}) available$/i)?.[1]??l.match(/^(?:共\s*)?(\d{1,3})\s*项(?:权益)?可用$/)?.[1]).find(Boolean);
@@ -143,7 +152,8 @@ export async function probePortal(call,key,url=portals[key]){
    await wait(900);
    const reply=await call('Runtime.evaluate',{expression:`(${inspectBenefits.toString()})(${JSON.stringify(key)},${JSON.stringify(url)})`,returnByValue:true,timeout:1800},sessionId).catch(()=>null);
    const d=reply?.result?.value;
-   if(reply?.exceptionDetails||!d||d.login){prev='';continue}
+   if(reply?.exceptionDetails||!d){prev='';continue}
+   if(d.login||d.challenge){if(Date.now()-start>=8000)return {authRequired:true};prev='';continue}
    const sig=JSON.stringify(d);
    if(sig===prev&&Date.now()-start>=4000){
     if(key==='one')d.accounts=await accountSummary(call,sessionId).catch(()=>null);
@@ -166,6 +176,7 @@ export function describeBenefits({one,dev,perks,points,play,store,now=new Date()
   const title=m.month?'开发者赠金 · '+m.month.replace(/^([A-Z][a-z]+) ['’](\d\d)$/,(s,mon,y)=>{const i='jan feb mar apr may jun jul aug sep oct nov dec'.split(' ').indexOf(mon.slice(0,3).toLowerCase());return i<0?s:`20${y} 年 ${i+1} 月` }):'开发者月赠';
   const detail=left&&total&&Number(left.slice(1))<=Number(total.slice(1))?`剩余 ${left} / ${total}`:'余额待核实';
   row(title,detail+(m.offer?' · 有领取入口':''),'dev',m.offer?'去领取':'核对',!!m.offer);
+  if(left&&total)Object.assign(rows.at(-1),{hasQuota:true,endDate:civilDate(m.expiry)||undefined});
  }
  if(!monthly.length)row('开发者月赠',dev?'未列出月赠批次':'未读到权益页','dev','核对');
  // Compare against the portal's local calendar, not the worker's shell timezone.
@@ -187,16 +198,17 @@ export function describeBenefits({one,dev,perks,points,play,store,now=new Date()
  }
  if(!items.some(x=>x.id==='flow'))row('Flow','未核实专属次数','flow','打开');
  row('Google AI 点数',points?.points!=null?points.points+' 点 · 非 Flow 剩余次数':'点数待核实','points','查明细');
+ if(points?.points!=null)Object.assign(rows.at(-1),{hasQuota:true,...resetHint([points.resetLine],now.getTime()/1000)});
  if(!items.some(x=>x.id==='gemini'))row('Gemini','见「网页」用量，不折算为 API 金额','gemini','看用量');
  row('Antigravity','见「Agent」各模型窗口','antigravity','打开');
  if(!items.some(x=>x.id==='notebook'))row('NotebookLM',perks?.notebook?'会员权益页已列出':'未核实版本与用量','notebook','打开');
  if(!items.some(x=>x.id==='gmail'))row('Workspace',perks?.workspace?'会员页列有 Gmail、Docs 内置 Gemini':'会员权益待核实','workspace','打开');
  row('Google One',one?`存储已用 ${one.usage} / ${one.storage}`:'未读到存储用量','one');
  row('开发者权益 / Colab',!dev?'读取失败，请到官网核实':dev.colab?'列有 Colab 权益，请核实条件':'未见单列 Colab 算力赠送','dev','核对');
- if(dollars(dev?.special)||dollars(dev?.annual))row('其他云赠金',`Gen AI 专项 ${dollars(dev.special)??'待核实'} · 年度 ${dollars(dev.annual)??'待核实'}`,'dev');
+ if(dollars(dev?.special)||dollars(dev?.annual))row('其他云赠金',`Gen AI 专项 ${dollars(dev.special)??'待核实'} · 年度 ${dollars(dev.annual)??'待核实'} · 截止日期未提供`,'dev');
  if(dev?.cert)row('Cloud 认证奖励','需满足认证条件 · 不计入余额','dev','看条件');
  if(dev?.nvidia)row('NVIDIA 社区活动','徽章与 Gemini 赠金有条件 · 非已到账','dev','看条件');
- if(dev?.skills)row('Google Skills',`每月 ${dev.skills} 学习积分 · 非 API 赠金`,'dev');
+ if(dev?.skills)row('Google Skills',`每月 ${dev.skills} 学习积分 · 非 API 赠金 · 截止日期未提供`,'dev');
  row('全部会员权益',perks?.count?`官网列出 ${perks.count} 项 · 不代表均可领取`:'查看资格、兑换条件和历史','perks','去官网');
  const notes=[];
  if(!one||!dev||!perks||!points)notes.push('部分页面未核实');
@@ -207,7 +219,11 @@ export function describeBenefits({one,dev,perks,points,play,store,now=new Date()
 export async function googleBenefits(call){
  const load=k=>probePortal(call,k);
  const [one,perks]=await Promise.all([load('one'),load('perks')]);
+ if(one?.authRequired&&perks?.authRequired)return {rows:[],stale:true,error:'浏览器会话未确认',authRequired:true};
  const detail=key=>{const matches=perks?.items?.filter(x=>x.id===key)||[];return matches.length===1?probePortal(call,key,benefitPage(matches[0].path)):null};
  const [dev,points,play,store]=await Promise.all([load('dev'),load('points'),detail('play'),detail('store')]);
- return describeBenefits({one,dev,perks,points,play,store});
+ const verified=d=>d?.authRequired?null:d;
+ const report=describeBenefits({one:verified(one),dev:verified(dev),perks:verified(perks),points:verified(points),play:verified(play),store:verified(store)});
+ if(!report.rows.length&&[one,dev,perks,points].some(d=>d?.authRequired))return {...report,error:'浏览器会话未确认',authRequired:true};
+ return report;
 }

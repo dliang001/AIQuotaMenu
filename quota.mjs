@@ -1,6 +1,7 @@
 // Local read-only adapters. No shell, no token refresh, no cookies, no model calls.
-import {serveAccount} from './accounts.mjs';
-import {inspectGrants,parseGrants} from './grants.mjs';
+import {serveAccount,syncAccount} from './accounts.mjs';
+import {inspectGrants,parseGrants,civilDate} from './grants.mjs';
+import {epoch,windowEnd,countdown,resetHint} from './deadlines.mjs';
 import {routeProfiles,profileIssue,ambiguous,openPortal,changed,slotIssue} from './profiles.mjs';
 import {portals,inspectBenefits,probePortal,googleBenefits,playPage,benefitPage,dollars} from './benefits.mjs';
 import {readFileSync,existsSync} from 'node:fs';
@@ -18,11 +19,15 @@ const children=new Set();
 const now=()=>Math.floor(Date.now()/1000);
 const fail=reason=>{throw new Error(reason)};
 const cleanError=new Set([profileIssue,ambiguous,changed,slotIssue,'请登录 Google Cloud','请登录 OpenAI Platform 查看月赠金','请在账单页完成浏览器验证','多个结算账号，请打开指定赠金页','需组织所有者权限查看赠金','当前账单未列出订阅月赠金','未读到有效月赠金明细','请打开赠金页核对余额','请在 ChatGPT 设置中完成验证','此 Chrome 未登录','已登录，未显示用量','未检测到应用或网页','CLI 未授权 · 已配置代理','CLI 未授权','需在用量页查看','页面未提供明确用量','网页已登录，未给出余量','浏览器会话未确认','未安装 CLI','查询超时','未登录','需重新登录','凭据已过期','未配置密钥','未配置账号','接口暂不可用','未返回额度','未识别额度格式','请打开 Chrome','未连接 Chrome 9222','页面未返回额度','网页未展示额度','网页需登录','打开网页后检测','未检测到额度提示','读取受限，稍后再试','用量页未更新','需在网页查看','已登录，需在用量页查看','浏览器不支持隐藏页','用量页加载超时','未找到用量页','请检查账号状态']);
+// Machine-readable signal for the scheduler. A signed-in status or a network
+// error must not be treated as a request to sign in again.
+const loginErrors=new Set(['请登录 Google Cloud','请登录 OpenAI Platform 查看月赠金','请在账单页完成浏览器验证','请在 ChatGPT 设置中完成验证','此 Chrome 未登录','CLI 未授权 · 已配置代理','CLI 未授权','浏览器会话未确认','未登录','需重新登录','凭据已过期','网页需登录']);
+export function needsSignIn(report){return report.authRequired===true||loginErrors.has(report.error)}
 function checked(v){return typeof v==='number'&&Number.isFinite(v)}
-function epoch(v){const t=typeof v==='string'?Date.parse(v)/1000:v;return checked(t)&&t>0?Math.floor(t>1e12?t/1000:t):undefined}
+
 function entitlement(s){return typeof s==='string'&&/^[a-zA-Z0-9 _+.-]{1,22}$/.test(s)?s.replace(/^prolite$/i,'Pro Lite').replace(/^\w/,c=>c.toUpperCase()):''}
 function labelMins(v){return v===10080?'每周':v===1440?'每日':v===43200?'30 天':Number.isInteger(v)&&v>0?(v%60===0?`${v/60} 小时`:`${v} 分钟`):'当前'}
-function metric(label,percent,reset,extra={}){if(!checked(percent)||percent<0||percent>100)return null;return {label,percent,reset:epoch(reset),...extra}}
+function metric(label,percent,reset,extra={}){if(!checked(percent)||percent<0||percent>100)return null;return {label,percent,reset:undefined,...windowEnd(reset),...extra}}
 function result(rows,sub='',note='',stale=false){rows=rows.filter(Boolean);if(!rows.length)fail('未返回额度');return {rows,sub,note,stale}}
 function exec(cmd,args,mode='text',timeout=12000){
  const file=bins.map(s=>join(s,cmd)).find(s=>existsSync(s));if(!file)fail('未安装 CLI');
@@ -55,14 +60,26 @@ export function parseCodex(d){
  for(const [id,v] of sets){for(const w of [v?.primary,v?.secondary]){
   if(!w||!checked(w.usedPercent)||w.usedPercent<0)continue;
   const prefix=id==='codex'?'':`${entitlement(v.limitName||id)||'专项'} · `;
-  const period=labelMins(w.windowDurationMins);rows.push(metric(prefix+(period==='每周'?'每周共享':period),Math.max(0,100-w.usedPercent),w.resetsAt));
+  const period=labelMins(w.windowDurationMins);rows.push(metric(prefix+(period==='每周'?'每周共享':period),Math.max(0,100-w.usedPercent),w.resetsAt??w.resets_at));
  }}
  const reset=d.rateLimitResetCredits;
  if(Number.isSafeInteger(reset?.availableCount)&&reset.availableCount>0){
   const visible=Array.isArray(reset.credits)?reset.credits.filter(x=>x?.resetType==='codexRateLimits'&&x?.status==='available'):[];
-  const ends=visible.map(x=>epoch(x.expiresAt)).filter(Boolean);
-  const expires=ends.length===reset.availableCount?Math.min(...ends):undefined;
-  if(!expires||expires>now())rows.push({label:'赠送重置券',value:reset.availableCount+' 次',expires});
+  const byExpiry=new Map();
+  let unknown=reset.availableCount;
+  for(const x of visible.length<=reset.availableCount?visible:[]){
+   const expires=epoch(x.expiresAt),endDate=civilDate(x.expiresAt);
+   if(!expires&&!endDate)continue;
+   unknown--;
+   if(expires&&expires<=now())continue;
+   const key=expires||endDate;
+   byExpiry.set(key,(byExpiry.get(key)||0)+1);
+  }
+  const sortKey=k=>typeof k==='number'?new Date(k*1000).toISOString():k;
+  for(const [key,count] of [...byExpiry].sort(([a],[b])=>sortKey(a).localeCompare(sortKey(b)))){
+   rows.push({label:'赠送重置券',value:count+' 次',...(typeof key==='number'?{expires:key}:{endDate:key})});
+  }
+  if(unknown>0)rows.push({label:'赠送重置券',value:unknown+' 次'});
  }
  return result(rows,[entitlement(main?.planType||d.account?.planType),''].filter(Boolean).join(' · '),d.ordinaryUsageAllowed===false?'常规用量已受限':'');
 }
@@ -102,9 +119,11 @@ async function grok(){
  return parseGrokCLI(d);
 }
 export function parseGrokCLI(d){
- const c=d.config||{}, period=c.currentPeriod?.type;
+ const c=d.config||{}, current=c.currentPeriod??c.current_period,period=current?.type;
  const label=period==='USAGE_PERIOD_TYPE_WEEKLY'?(c.isUnifiedBillingUser===true?'每周共享额度':'每周'):period==='USAGE_PERIOD_TYPE_MONTHLY'?'每月':'订阅额度';
- if(checked(c.creditUsagePercent)&&c.creditUsagePercent>=0&&c.creditUsagePercent<=100)return result([metric(label,100-c.creditUsagePercent,c.currentPeriod?.end||c.billingPeriodEnd)],entitlement(d.subscription_tier));
+ // A weekly window must never inherit the monthly invoice or renewal date.
+ const end=current?.end??current?.endTime??current?.end_time??c.resetAt??(period==='USAGE_PERIOD_TYPE_WEEKLY'?undefined:c.billingPeriodEnd??d.billingCycle?.billingPeriodEnd);
+ if(checked(c.creditUsagePercent)&&c.creditUsagePercent>=0&&c.creditUsagePercent<=100)return result([metric(label,100-c.creditUsagePercent,end)],entitlement(d.subscription_tier));
  if(d.monthlyLimit?.val>0&&checked(d.usage?.totalUsed?.val))return result([metric('每月',100*Math.max(0,1-d.usage.totalUsed.val/d.monthlyLimit.val),d.billingCycle?.billingPeriodEnd)]);
  fail('未返回额度');
 }
@@ -128,32 +147,41 @@ export function matchingSite(id,tab){
 export function workSummary(packages){
  const credits=packages.filter(p=>typeof p?.unit==='string'&&p.unit.toLowerCase()==='credits');
  if(!credits.length)fail('未返回额度');
- let total=0,left=0;
+ const batches=new Map();
  for (const p of credits){
   if(![p.total,p.left].every(v=>/^(?:\d+)(?:\.\d+)?$/.test(String(v))&&Number.isFinite(Number(v))))fail('未识别额度格式');
-  total+=Number(p.total);left+=Number(p.left);
+  const deadline=windowEnd(p.cycleEnd);
+  const key=JSON.stringify(deadline);
+  const b=batches.get(key)??{total:0,left:0,deadline};
+  b.total+=Number(p.total);b.left+=Number(p.left);batches.set(key,b);
  }
- if(!Number.isFinite(total)||!Number.isFinite(left))fail('未识别额度格式');
  const fmt=n=>n.toLocaleString('zh-CN',{maximumFractionDigits:4});
- const rows=[{label:'剩余积分',value:total>0?`${fmt(left)} / ${fmt(total)}`:fmt(left)}];
- if(total>0&&left<=total)rows.unshift(metric('积分比例',100*(left/total)));
+ const rows=[];
+ for(const {total,left,deadline} of batches.values()){
+  if(!Number.isFinite(total)||!Number.isFinite(left))fail('未识别额度格式');
+  if(total>0&&left<=total)rows.push(metric('积分比例',100*(left/total),undefined,deadline));
+  rows.push({label:'剩余积分',value:total>0?`${fmt(left)} / ${fmt(total)}`:fmt(left),...deadline});
+ }
  return result(rows,'套餐与用量');
 }
 // Strict labels only. A bare percentage is ambiguous; never decide the direction by guessing.
 export function parsePanel(lines,id){
  const rows=[];const rules=[[/^(?:5\s*小时(?:用量|限额|额度|使用量)?|5[- ]?hour(?: usage| limit)?|current session|当前会话)$/i,'5 小时'],[/^(?:每周(?:限额|用量|额度|使用量)?|周(?:用量|限额|额度)|weekly(?: usage| limit| credits)?|本周用量|7\s*天用量)$/i,'每周'],[/^(?:总使用量|本月用量|每月限额|月用量|monthly(?: usage| credits| limit)?|total usage)$/i,'月度'],[/^(?:积分|点数|credit usage|credits|用量|使用量|usage|included usage|额度用量|套餐用量)$/i,'订阅用量']];
- let label='',budget=0;
- for(const str of lines.slice(0,90)){
+ let label='',budget=0,begin=0;
+ const isHeading=s=>rules.some(([re])=>re.test(s));
+ for(const [i,str] of lines.slice(0,90).entries()){
   if(typeof str!=='string'||str.length>78)continue;
   const s=str.trim();if(!s)continue;
-  const rule=rules.find(([re])=>re.test(s));if(rule){label=rule[1];if(/总使用量|total usage/i.test(s))label='总用量';if(/当前会话|current session/i.test(s))label='当前';budget=3;continue}
+  const rule=rules.find(([re])=>re.test(s));if(rule){label=rule[1];if(/总使用量|total usage/i.test(s))label='总用量';if(/当前会话|current session/i.test(s))label='当前';budget=3;begin=i+1;continue}
   if(!label||--budget<0)continue;
   const left=s.match(/^(?:剩余|可用|还剩|remaining)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%$|^(\d+(?:\.\d+)?)\s*%\s*(?:left|remaining|剩余|可用)$/i);
   const used=s.match(/^(?:已消耗|已使用|已用|已使用了|used)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%$|^(\d+(?:\.\d+)?)\s*%\s*(?:used|已用|已使用)$/i);
   if(!left&&!used)continue;
   const m=left||used,n=Number(m[1]||m[2]);if(!Number.isFinite(n)||n<0||n>100)continue;
   const key=label;if(rows.some(r=>r.label===key))fail('未识别额度格式');
-  rows.push(metric(key,left?n:100-n));label='';
+  const next=lines[i+1];
+  const nearby=lines.slice(begin,i);if(typeof next==='string'&&!isHeading(next))nearby.push(next);
+  rows.push(metric(key,left?n:100-n,undefined,resetHint(nearby)));label='';
  }
  if(!rows.length)fail('页面未提供明确用量');return result(rows,id==='grokWeb'?'Grok 用量页':'用量页');
 }
@@ -170,12 +198,13 @@ async function connect(){
  return {call,close:()=>sock.close()};
 }
 // This function executes exclusively on the specified HTTPS origin. No page text leaves the tab except quota fields.
-async function inspect(site,origin,privatePage){
+export async function inspect(site,origin,privatePage){
  const url=new URL(location.href);if(url.origin!==origin)return ['accounts.google.com','auth.openai.com','account.minimax.cn','auth.x.ai','accounts.x.ai','accounts.grok.com'].includes(url.hostname)&&/login|signin|auth|sign-in|accountchooser/i.test(url.pathname)?{login:true}:null;
  if(/\/(login|auth\/login|sign-in|signin)(?:\/|$)/i.test(url.pathname))return {login:true};
  const all=(s,root=document)=>[...root.querySelectorAll(s)];
  const visible=e=>e.getClientRects().length>0&&getComputedStyle(e).visibility!=='hidden';
  if(!document.body)return null;
+ if(/just a moment|security verification|security check|正在验证/i.test(document.title))return {challenge:true};
  const buttons=all('button, a[href*="login"], [role="button"], [role="menuitem"], [role="tab"]').filter(visible);
  if(site==='grokWeb'&&document.querySelector('[data-testid="anon-settings-button"]'))return {login:true};
  if(['workbuddy','kimiWeb','minimax'].includes(site)){
@@ -185,16 +214,16 @@ async function inspect(site,origin,privatePage){
    // Exactly one read-only site request in a new isolated usage tab. No cookies or identifiers returned.
    if(window.__aqSummaryRead)return null;window.__aqSummaryRead=true;
    try{const res=await fetch('/billing/meter/get-user-resource-summary',{method:'POST',body:'{}',headers:{'Content-Type':'application/json'},credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(2400)});
-    if([401,403].includes(res.status))return {login:true};if(!res.ok)return {unknown:true};
+    if([401,403].includes(res.status))return {login:true,definitive:true};if(!res.ok)return {unknown:true};
     const body=await res.json(),ps=body?.data?.Packages;
     if(!Array.isArray(ps))return {unknown:true};
-    return {packages:ps.map(({CapacityUnit:unit,CycleTotalCapacity:total,CycleRemainCapacity:left})=>({unit,total,left}))};
+    return {packages:ps.map(({CapacityUnit:unit,CycleTotalCapacity:total,CycleRemainCapacity:left,CycleEndTime:cycleEnd})=>({unit,total,left,cycleEnd}))};
    }catch{return {unknown:true}}
   }
   if(site==='workbuddy')return null;
   if(site==='kimiWeb'&&!url.pathname.startsWith('/code/console')||site==='minimax'&&!url.pathname.startsWith('/console/usage'))return null;
   const root=document.querySelector('main,[role=main]')||document.body;
-  const lines=root.innerText.split('\n').map(s=>s.trim()).filter(s=>s.length<75&&!/@|https?:|\d{8}/i.test(s)&&/^(?:\d+(?:\.\d+)?\s*%|5\s*小时|7\s*天|每周|本周|每月|本月|周用量|月用量|已用|当前会话|已使用|剩余|已消耗|可用|总使用量|积分|用量|额度用量|总用量|5[- ]hour|weekly|monthly|current session|total usage|remaining|used|usage|credits)/i.test(s));
+  const lines=root.innerText.split('\n').map(s=>s.trim()).filter(s=>s.length<75&&!/@|https?:|\d{8}/i.test(s)&&/^(?:\d+(?:\.\d+)?\s*%|5\s*小时|7\s*天|每周|本周|每月|本月|周用量|月用量|已用|当前会话|已使用|剩余|已消耗|可用|总使用量|积分|用量|额度用量|总用量|5[- ]hour|weekly|monthly|current session|total usage|remaining|used|usage|credits|resets?\b|(?:下次)?重置|将于|.{1,40}后重置$)/i.test(s));
   if(lines.some(l=>l.includes('%')))return {lines};
   return null;
  }
@@ -240,7 +269,17 @@ async function inspect(site,origin,privatePage){
   const breakdown=list?all('li',list).map(e=>(e.title||e.innerText||'').trim()).filter(t=>t.length<=45&&!/@|https?:/.test(t)):[];
   const plan=all('span,div,h1,h2,h3').find(e=>!e.childElementCount&&/^(?:Plus|Premium|Super|Ultra|SuperGrok(?: Lite| Heavy)?)$/i.test(e.textContent?.trim()))?.textContent.trim();
   if(!list&&used>0&&performance.now()<8500)return null;
-  return {grok:{label,used,plan,breakdown},media};
+  // Only the innermost weekly card. Its parent also contains a different
+  // monthly spending reset; the plan renewal is not a quota reset either.
+  let resetLines=[];
+  for(let node=bar.parentElement,depth=0;node&&node!==document.body&&depth<5;node=node.parentElement,depth++){
+   const text=node.innerText||'';
+   if(text.length>500||/set monthly limit|monthly spending|additional usage|月度上限|额外用量/i.test(text))break;
+   const lines=text.split('\n').map(s=>s.trim()).filter(s=>s.length<=80&&!/@|https?:|\d{8}/i.test(s)&&/^(?:resets?\b|(?:下次|额度)?重置|将于)|重置$/i.test(s));
+   if(lines.length){resetLines=lines;break}
+  }
+  if(!resetLines.length&&performance.now()<4500)return null;
+  return {grok:{label,used,plan,breakdown,resetLines},media};
  }
  if(site!=='chatgpt')return null;
  if(media.length)return {media,mediaOnly:true};
@@ -281,10 +320,12 @@ export function inspectChatGPTUsage(){
   const p=[...t.matchAll(/(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)|(?:剩余|已使用|已用)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%/gi)];
   if(p.length!==1||windows.some(w=>w.key===key))continue;
   const v=Number(p[0][1]??p[0][3]);if(v>100||v<0)continue;
-  const reset=t.match(/Resets? in\s*((?:\d+\s*[dhms]\s*)+)|((?:\d+\s*(?:天|小时|分钟|秒)\s*)+)后重置/i);
+  const reset=t.match(/Resets? in\s*((?:\d+\s*[dhms](?![a-z])\s*)+)(?!\s*\d+\s*[a-z])|((?:\d+\s*(?:天|小时|分钟|秒)\s*)+)后重置/i);
   const units={d:86400,h:3600,m:60,s:1,天:86400,小时:3600,分钟:60,秒:1};
   const relativeResetSeconds=reset?[...(reset[1]||reset[2]).matchAll(/(\d+)\s*([dhms]|天|小时|分钟|秒)/gi)].reduce((s,[_,n,u])=>s+Number(n)*units[u.toLowerCase()],0):null;
-  windows.push({key,percent:/used|已用|已使用/i.test(p[0][0])?100-v:v,relativeResetSeconds});
+  const hint=t.replace(p[0][0],'').trim().replace(/^[·|\s]+|[·|\s]+$/g,'');
+  const resetLines=!relativeResetSeconds&&hint.length<=80&&!/@|https?:|\d{8}/.test(hint)&&/^(?:resets?\b|(?:下次)?重置|将于)|重置$/i.test(hint)?[hint]:[];
+  windows.push({key,percent:/used|已用|已使用/i.test(p[0][0])?100-v:v,relativeResetSeconds,resetLines});
  }
  if(!windows.length)return null;
  const credit=lines.map(s=>s.match(/^(?:([\d,]+)\s+credits? remaining|剩余额度\s*[:：]\s*([\d,]+))$/i)).find(Boolean);
@@ -299,9 +340,7 @@ export function parseChatGPTUsage(data,checkedAt=now()){
  for(const w of data.windows){
   if(!checked(w.percent)||w.percent<0||w.percent>100)continue;
   const label=w.key==='weekly'?(data.shared?'每周共享':'每周'):w.key==='5h'?'5 小时':w.key?`${w.key.replace(/h$/,'')} 小时`:'当前';
-  let resetText='';
-  if(checked(w.relativeResetSeconds)&&w.relativeResetSeconds>0){let s=Math.floor(w.relativeResetSeconds),d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);resetText=[d?d+' 天':'',h?h+' 小时':'',!d&&m?m+' 分钟':''].filter(Boolean).join(' ')+'后'}
-  rows.push(metric(label,w.percent,undefined,{resetText}));
+  rows.push(metric(label,w.percent,undefined,w.relativeResetSeconds?countdown(w.relativeResetSeconds,checkedAt):resetHint(w.resetLines??[],checkedAt)));
  }
  if(/^\d{1,9}$/.test(data.creditsRemaining||''))rows.push({label:'网页点数',value:data.creditsRemaining+' 点'});
  return result(rows,[data.plan?data.plan.replace(/^ChatGPT\s*/i,''):'',data.shared?'与 Codex 共用':''].filter(Boolean).join(' · '),'');
@@ -310,7 +349,7 @@ export function parseGrokDashboard(g){
  const weekly=/^(?:weekly included usage|每周包含的用量|每周包含用量|每周内含用量|每周用量|每周套餐用量|每周包含的使用量)$/i;
  if(!weekly.test(g?.label||'')||!checked(g.used)||g.used<0||g.used>100)fail('未识别额度格式');
  const names=new Map([['imagine','生图与视频'],['grok imagine','生图与视频'],['images & videos','生图与视频'],['images','生图'],['image','生图'],['image generation','生图'],['生图','生图'],['图片','生图'],['图像','生图'],['videos','视频'],['video','视频'],['video generation','视频'],['视频','视频'],['chat','对话'],['grok chat','对话'],['聊天','对话'],['对话','对话'],['grok build','Build'],['build','Build'],['api','API'],['voice','语音'],['语音','语音'],['other','其他'],['others','其他']]);
- const a=result([metric('每周共享额度',100-g.used,g.reset)],entitlement(g.plan)||'订阅用量');
+ const a=result([metric('每周共享额度',100-g.used,g.reset,Object.keys(windowEnd(g.reset)).length?{}:resetHint(g.resetLines??[]))],entitlement(g.plan)||'订阅用量');
  let total=0,parts=[];
  for(const t of g.breakdown||[]){
   const v=t.match(/^(.{1,28}?)\s+(\d+(?:\.\d+)?)\s*%$/),name=v&&names.get(v[1].trim().toLowerCase());
@@ -324,26 +363,43 @@ export function parseGrokDashboard(g){
 // Never convert the product attribution percentages above into media limits.
 export function mediaRows(input){
  const out=new Map(),ambiguous=new Set();
- function put(m){if(!m)return;const old=out.get(m.label);if(old&&(old.value!==m.value||old.percent!==m.percent))ambiguous.add(m.label);else out.set(m.label,m)}
+ const conflicts=new Set(),dates=['reset','resetText','resetDate','resetZone','estimated'];
+ function put(m){
+  if(!m)return;
+  const old=out.get(m.label);
+  if(old&&(old.value!==m.value||old.percent!==m.percent)){ambiguous.add(m.label);return}
+  if(old&&dates.some(k=>old[k]!=null)){
+   if(!dates.some(k=>m[k]!=null))return;
+   if(dates.some(k=>old[k]!==m[k]))conflicts.add(m.label);
+  }
+  if(conflicts.has(m.label))for(const k of dates)delete m[k];
+  out.set(m.label,m);
+ }
  for(const entry of input||[]){
   const text=typeof entry==='string'?entry:entry?.text;
   if(typeof text!=='string'||text.length>170||/@|https?:|\d{8}/.test(text))continue;
-  for(const s of text.split(/[\n;；。]/).map(s=>s.trim())){
+  const parts=text.split(/[\n;；。]/).map(s=>s.trim());
+  const video=/视频|影片|\bvideos?\b/i.test(text),image=/图片|图像|生图|圖片|圖像|\bimages?\b/i.test(text);
+  const hints=parts.map(s=>s.replace(/^.+?\s+(?=resets?\b|(?:下次)?重置时间)/i,''));
+  if(typeof entry.resetText==='string')hints.push('Resets '+entry.resetText);
+  const deadline=video===image?{}:resetHint(hints);
+  for(const s of parts){
    const isVideo=/视频|影片|\bvideos?\b/i.test(s),isImage=/图片|图像|生图|圖片|圖像|\bimages?\b/i.test(s);
    if(isVideo===isImage||/\d\s*(?:\/|of)\s*\d|\d+[.,]\d+\s*(?:images?|videos?|张|条|段|次|个)|\d\s*%.*\d\s*%/i.test(s))continue;
    const label=isVideo?'视频':'生图';
    const count=s.match(/(\d+)\s+(?:more\s+)?(?:images?|videos?)(?:\s+generations?)?\s+(?:left|remaining)\b|(?:剩余|还可生成|还能生成|可再生成|剩餘)\s*[:：]?\s*(\d+)\s*(?:张|条|段|次|个|張|條)|(?:images?|videos?)(?:\s+generations?)?\s+(?:left|remaining)\s*[:：]?\s*(\d+)/i);
-   if(count){put({label,value:(count[1]||count[2]||count[3])+' 次'});continue}
-   if(/(?:reached|exceeded).{0,34}limit|out of (?:images|videos)|已达.{0,12}(?:上限|限额)|次数已用完|额度已用尽/i.test(s)){put({label,value:'已达上限',negative:true});continue}
+   if(count){put({label,value:(count[1]||count[2]||count[3])+' 次',...deadline});continue}
+   if(/(?:reached|exceeded).{0,34}limit|out of (?:images|videos)|已达.{0,12}(?:上限|限额)|次数已用完|额度已用尽/i.test(s)){put({label,value:'已达上限',negative:true,...deadline});continue}
    if(typeof entry!=='object'||entry?.kind!=='meter'||!/limit|quota|allowance|限额|额度/i.test(s))continue;
    const m=s.match(/(\d+(?:\.\d+)?)\s*%\s*(used|remaining|left)|(?:已使用|已用|剩余)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%/i);
-   if(m){const n=Number(m[1]??m[3]);if(n>=0&&n<=100)put(metric(label,/used|已用|已使用/i.test(m[0])?100-n:n,undefined,entry.resetText?{resetText:entry.resetText}:{}))}
+   if(m){const n=Number(m[1]??m[3]);if(n>=0&&n<=100)put(metric(label,/used|已用|已使用/i.test(m[0])?100-n:n,undefined,deadline))}
   }
  }
  return ['生图','视频'].filter(k=>out.has(k)&&!ambiguous.has(k)).map(k=>out.get(k));
 }
 export function parseWeb(d,id){
  const media=mediaRows(d.media);
+ if(d.challenge)fail('浏览器会话未确认');
  if(d.login)fail('此 Chrome 未登录');
  if(d.mediaOnly){if(!media.length)fail('未检测到额度提示');return result(media,'页面额度提示')}
  if(d.grok&&id==='grokWeb'){const a=parseGrokDashboard(d.grok);a.rows.push(...media);return a}
@@ -353,14 +409,8 @@ export function parseWeb(d,id){
   const m=s.match(/(\d+(?:\.\d+)?)\s*%\s*used|已(?:使)?用(?:了)?\s*(\d+(?:\.\d+)?)\s*%/i);if(!m)continue;
   const used=Number(m[1]||m[2]);if(used>100)continue;
   const label=id==='gemini'?(/weekly|每周|本周|周限额/i.test(s)?'每周':'当前'):(/current session|当前会话/i.test(s)?'当前':/sonnet/i.test(s)?'Sonnet':'全部模型');
-  const resetLine=s.split('\n').map(s=>s.trim()).find(t=>/^(?:Resets? |重置时间|将于)|重置$/i.test(t));
-  let resetText='';
-  if(resetLine){
-   const z=resetLine.match(/^Resets? (?:([A-Za-z]{3}) (\d{1,2}) )?(?:at )?(\d{1,2}):(\d\d)\s*(AM|PM)?$/i);
-   if(z){const mo='jan feb mar apr may jun jul aug sep oct nov dec'.split(' ').indexOf(z[1]?.toLowerCase())+1;let h=+z[3];if(z[5])h=h%12+(z[5].toLowerCase()==='pm'?12:0);resetText=`${mo?`${mo}/${z[2]} `:''}${String(h).padStart(2,'0')}:${z[4]}`}
-   else if(resetLine.length<38&&!/@|https?:/.test(resetLine))resetText=resetLine.replace(/^Resets? /i,'').replace(/重置$/,'').trim();
-  }
-  if(!rows.some(r=>r.label===label))rows.push(metric(label,100-used,undefined,{resetText}));
+  const deadline=resetHint(s.split('\n'));
+  if(!rows.some(r=>r.label===label))rows.push(metric(label,100-used,undefined,deadline));
  }
  const stale=/yesterday|\d+ (?:hours?|days?) ago|昨天|前天|小时前|天前/i.test(d.updated||'');
  const note=stale?'用量页显示的是旧数据':d.zone&&d.zone!==Intl.DateTimeFormat().resolvedOptions().timeZone?`网页时区 ${d.zone}`:'';
@@ -408,7 +458,7 @@ async function grantWeb(id,account={}){
     if(d?.grants)snapshot=parseGrants(d,id);
    }catch{}finally{if(other)await call('Target.detachFromTarget',{sessionId:other}).catch(()=>{})}
   }
-  const fallback=reason=>({...snapshot,stale:true,note:[snapshot.note,'已打开页快照 · '+reason].filter(Boolean).join('；')});
+  const fallback=reason=>({...snapshot,stale:true,authRequired:reason==='新页需验证'||reason==='新页需登录',note:[snapshot.note,'已打开页快照 · '+reason].filter(Boolean).join('；')});
   let pending=null,blocked=false;
   try{
   const url=google&&exact.length===1?new URL(exact[0].url).origin+new URL(exact[0].url).pathname:sites[id];
@@ -466,22 +516,33 @@ async function web(id,allowCreate){
  try{
   const url=sites[id],origin=new URL(url).origin;
   let targetId;
-  if(optional&&!(await call('Target.getTargets')).targetInfos.some(t=>matchingSite(id,t)))fail('未检测到应用或网页');
-  if(allowCreate){try{created=await call('Target.createTarget',{url:['grokWeb','gemini'].includes(id)?'about:blank':url,background:true,hidden:true});targetId=created.targetId}catch(e){if(e.message===profileIssue)throw e;fail('浏览器不支持隐藏页')}}
+  if(allowCreate){
+   const pages=id==='gemini'?[]:(await call('Target.getTargets')).targetInfos.filter(t=>matchingSite(id,t));
+   if(optional&&!pages.length)fail('未检测到应用或网页');
+   const contexts=new Set(pages.map(t=>t.browserContextId));
+   if(contexts.size>1)fail(ambiguous);
+   const browserContextId=pages[0]?.browserContextId;
+   try{created=await call('Target.createTarget',{url:'about:blank',background:true,hidden:true,...(browserContextId?{browserContextId}:{})});targetId=created.targetId}
+   catch(e){if(e.message===profileIssue||browserContextId)fail(profileIssue);fail('浏览器不支持隐藏页')}
+   if(browserContextId&&(await call('Target.getTargetInfo',{targetId})).targetInfo.browserContextId!==browserContextId)fail(profileIssue);
+  }
   else{const pages=(await call('Target.getTargets')).targetInfos.filter(t=>t.type==='page'&&t.url.startsWith(origin+'/'));
    targetId=pages.find(t=>t.url.startsWith(url))?.targetId||pages[0]?.targetId;if(!targetId)fail('打开网页后检测')}
   sessionId=(await call('Target.attachToTarget',{targetId,flatten:true})).sessionId;
-  if(created&&['grokWeb','gemini'].includes(id)){
+  if(created){
    await call('Emulation.setDeviceMetricsOverride',{width:1360,height:860,deviceScaleFactor:1,mobile:false},sessionId);
    // Page.navigate may wait on network; let the bounded, origin-checked render loop own the deadline.
    void call('Page.navigate',{url},sessionId).catch(()=>{});
   }
   const expression=`(${inspect.toString()})(${JSON.stringify(id)},${JSON.stringify(origin)},${Boolean(created)})`;
-  const stop=Date.now()+(created?(['kimiWeb','workbuddy','minimax','grokWeb'].includes(id)?46000:24000):1800);
+  const started=Date.now();
+  const stop=started+(created?(['kimiWeb','workbuddy','minimax','grokWeb'].includes(id)?46000:24000):1800);
   do{
    await sleep(created?750:150);
    let a;try{const packet=await call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true,timeout:3000},sessionId);if(!packet.exceptionDetails)a=packet.result?.value}catch{}
-   if(a&&typeof a==='object'&&['login','signed','unknown','packages','lines','value','groups','grok','mediaOnly'].some(k=>Object.hasOwn(a,k)))return parseWeb(a,id);
+   // A signed-in SPA can briefly show its logged-out shell while restoring the session.
+   if(created&&!a?.definitive&&(a?.login||a?.challenge)&&Date.now()-started<7000)continue;
+   if(a&&typeof a==='object'&&['login','challenge','signed','unknown','packages','lines','value','groups','grok','mediaOnly'].some(k=>Object.hasOwn(a,k)))return parseWeb(a,id);
    if(!created)break;
   }while(Date.now()<stop);
   fail(id==='chatgpt'||(id==='grokWeb'&&!created)?'未检测到额度提示':'页面未返回额度');
@@ -513,8 +574,8 @@ async function run(ids,isolated=null,emit=row=>console.log(JSON.stringify(row)))
  if(process.env.AQ_GOOGLE_SLOT!=null)selection.slot=Number(process.env.AQ_GOOGLE_SLOT);
  if(ids[0]==='open'&&Object.hasOwn(sites,ids[1])){const c=isolated??await connect();try{
   const url=ids[1]==='benefit'?benefitPage(ids[2]):ids[1]==='play'?playPage(ids[2]):sites[ids[1]];
-  if(['openaiAPI','overview','openaiPlan','chatgpt'].includes(ids[1]))return await openPortal(c.call,url,'openai',selection);
-  if(['gemini','geminiAPI','play','benefit',...Object.keys(portals)].includes(ids[1]))return await openPortal(c.call,url,'google',selection);
+  if(['openaiAPI','overview','openaiPlan','chatgpt'].includes(ids[1]))return await openPortal(c.call,url,'openai',selection,c.onOpen);
+  if(['gemini','geminiAPI','play','benefit',...Object.keys(portals)].includes(ids[1]))return await openPortal(c.call,url,'google',selection,c.onOpen);
   await c.call('Target.createTarget',{url,background:false})}finally{c.close()}return}
  if(ids[0]==='open')throw Error('未知入口');
  const menu=ids[0]==='--menu';if(menu)ids.shift();
@@ -531,15 +592,17 @@ async function run(ids,isolated=null,emit=row=>console.log(JSON.stringify(row)))
     if(p.expected)a.sessionScope=p.expected;
     if(group==='google'){
      a.slot=p.slot;a.accountSlots=[...new Set([...p.slots,...(a.accountSlots||[])])].sort((a,b)=>a-b);
-     if(p.slot>0&&!p.error&&(!a.rows?.length||a.stale))a.error=slotIssue;
+     if(p.slot>0&&!p.error&&(!a.rows?.length||a.stale)&&!needsSignIn(a))a.error=slotIssue;
     }
    }
-  const detected=discover(id);emit({id,checkedAt:now(),detected,...a});
+  const detected=discover(id);emit({id,checkedAt:now(),detected,...a,authRequired:needsSignIn(a)});
  }));}finally{await profiles?.close()}
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
  if(process.argv[2]==='--account'){
   serveAccount(process.argv[3],process.argv[4],run).catch(()=>process.exit(1));
+ }else if(process.argv[2]==='--sync-account'){
+  syncAccount(process.argv[3],process.argv[4],process.argv.slice(5),run).catch(()=>{process.exitCode=1});
  }else{
  process.on('SIGTERM',()=>{for(const p of children){if(p.pid)try{process.kill(-p.pid,'SIGTERM')}catch{}}process.exit(0)});
  run(process.argv.slice(2)).catch(()=>{process.exitCode=1});

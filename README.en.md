@@ -29,8 +29,8 @@ For Codex alone, sign in to the official Codex CLI, allow only Codex under **Pri
 **Language:** Choose **English** or **简体中文** on the first screen or in the gear menu. Changes are immediate and saved on this Mac. The default is Simplified Chinese for a Chinese primary system language, English otherwise. This changes the app only, not websites, account nicknames or provider messages.
 
 1. Click the menu bar gauge. Select individual sources under **Privacy & Sources** and confirm with **Allow selected sources**. Nothing is selected on first launch or upgrade from v1. Manual refresh is the default. No developer accounts or sessions are bundled.
-2. Go to **Sources** and add an independent Google or OpenAI login. Log in yourself on the official website, then click **Verify**. Each group refreshes its selected profile only. Existing Chrome debugging is an advanced opt-in, not required for independent logins.
-3. Press ⌘R to refresh approved quotas. Enabling **Auto** schedules checks. Desktop claims require separate permission and a per-client switch. Avoid running them while working in the client. Results depend on provider availability, current login, region and UI language. Never assume an unknown balance is zero.
+2. In **Sources**, add a dedicated Google or OpenAI profile and sign in on the official site. Auto checks the selected profile on connection and after a detected sign-in return. In Manual, click **Verify**. **Reuse dedicated sessions in the background** is a separate opt-in for windowless Chrome in Auto. Closing the dedicated window stops background reuse until you reopen it or restart Yuguang. It never falls back to another account.
+3. Press ⌘R or choose **Auto-sync selected quotas**. A login or verification challenge pauses only the affected source, even across restarts. Refresh all skips paused sources. After verifying on the official site, refresh that source individually. Auto backs off on temporary errors and rechecks when a known deadline passes. Desktop check-ins are never scheduled.
 4. Settings → **Privacy & Sources**: deselect sources to revoke, or use the bottom reset command after closing dedicated windows. Reset moves registered browser profiles to Trash. Empty Trash yourself only after review.
 
 ## Interface
@@ -53,9 +53,11 @@ These native panels use the same synthetic data. Bars show **remaining** usage, 
 | Google benefits | Google One, Developer Program and AI Studio offers | Check eligibility on the official site. Opening an offer does not redeem it. |
 | DeepSeek and Kimi Code | Provider balance or usage | Opt in to local credentials per source. See [Privacy](PRIVACY.md). |
 | Claude, Grok, Kimi, WorkBuddy and MiniMax web | Information visible in a signed-in browser | Advanced: existing local Chrome debugging connection. Only use trusted, dedicated profiles. |
-| WorkBuddy, MiniMax Code and ZCode | Activity checks and optional claims | Experimental. Quit the signed-in desktop client first. Not every claim flow has been verified. |
+| WorkBuddy, MiniMax Code and ZCode | Daily reminders for the first two, on-demand activity checks for ZCode | Experimental. Only an explicit action opens that client. No automatic retries, no takeover of a running client. |
 
-**Missing a value?** Check the source permission, selected account and billing organization. Complete any verification on the official site. Plans, regions and page layouts vary. Signed out, unavailable and zero are distinct states.
+**Missing a value?** Check permission, the selected account and the billing organization. Signed out, unavailable and zero are distinct states. Dates belong to individual windows or grants. A Grok weekly reset is not the plan renewal or the monthly spending reset. Calendar dates retain the reported zone, countdowns are estimates and missing dates are labeled rather than guessed.
+
+**Check-ins:** Overview distinguishes an available check-in from a missing receipt. In **Rewards → Check-ins & events**, **Check in** checks status first and tries only one unambiguous free action. Without a receipt it does not report success. Confirmations apply to that client on this Mac for the local day, not to every account. Legacy scheduled claims are disabled.
 
 ## Roadmap
 

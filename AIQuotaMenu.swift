@@ -38,8 +38,9 @@ private struct Source: Identifiable {
 }
 private struct Metric: Decodable {
     let label: String, percent: Double?, value: String?, negative: Bool?, reset: Double?, resetText: String?
+    let resetDate:String?, resetZone:String?, estimated:Bool?, noExpiry:Bool?
     let expires: Double?, amountLeft: String?, amountTotal: String?, spent: String?, endDate: String?, startDate:String?, grantStatus:String?, unavailable:Bool?
-    let target:String?, action:String?, offer:Bool?, path:String?
+    let target:String?, action:String?, offer:Bool?, path:String?, hasQuota:Bool?
     var display: String {
         if amountLeft != nil, let value {return value}
         guard let n = percent else { return value ?? "—" }
@@ -47,20 +48,37 @@ private struct Metric: Decodable {
     }
     func expired(_ date: Date) -> Bool {
         if let endDate { return endDate < stamp(date,"yyyy-MM-dd") }
+        if let resetDate {return resetDate < stamp(date,"yyyy-MM-dd",zone:resetZone)}
         return (expires ?? reset).map { $0 <= date.timeIntervalSince1970 } ?? false
     }
     func resetLabel(_ now: Date) -> String {
-        if let expires {return expired(now) ? "待确认有效期" : stamp(Date(timeIntervalSince1970:expires),"M/d HH:mm")+" 到期"}
-        guard let t = reset else {
-            guard let s=resetText,!s.isEmpty else{return ""}
-            return s.hasSuffix("后") ? s+"重置" : s+" 重置"
+        if noExpiry==true {return "无到期日"}
+        if let endDate {return endDate.replacingOccurrences(of:"-",with:"/")+" 到期"}
+        if let expires {return stamp(Date(timeIntervalSince1970:expires),"yyyy/MM/dd HH:mm")+" 到期"}
+        if let reset {
+            let formatted=stamp(Date(timeIntervalSince1970:reset),"yyyy/MM/dd HH:mm")
+            return formatted+(estimated==true ? " 预计重置" : " 重置")
         }
-        let date=Date(timeIntervalSince1970:t)
-        if expired(now) { return "待确认重置" }
-        let cal=Calendar.autoupdatingCurrent
-        let same=cal.isDate(date,inSameDayAs:now)
-        let next=cal.date(byAdding:.day,value:1,to:now).map { cal.isDate(date,inSameDayAs:$0) } ?? false
-        return (same ? "今天 " : next ? "明天 " : "") + stamp(date, same || next ? "HH:mm" : "M/d HH:mm") + " 重置"
+        if let resetDate {
+            let date=resetDate.replacingOccurrences(of:"-",with:"/")
+            return [date,resetText,resetZone,"重置"].compactMap{$0}.joined(separator:" ")
+        }
+        if let s=resetText,!s.isEmpty {
+            if s.range(of:#"^\d\d:\d\d( UTC)?$"#,options:.regularExpression) != nil {return s+" 重置 · 日期未知"}
+            return s+" 重置"
+        }
+        return "截止日期未提供"
+    }
+    // Keep the date and the time/action on whole lines in the narrow quota column.
+    func compactDeadline(_ now:Date,_ language:AppLanguage)->String {
+        let text=resetLabel(now)
+        if language == .english,let resetDate,let resetZone,resetText==nil {
+            return "Resets ("+resetZone+")\n"+resetDate.replacingOccurrences(of:"-",with:"/")
+        }
+        if reset != nil || expires != nil || (resetDate != nil && (resetText != nil || resetZone != nil)) {
+            return text.split(separator:" ",maxSplits:1).map{language.text(String($0))}.joined(separator:"\n")
+        }
+        return text.components(separatedBy:" · ").map(language.text).joined(separator:"\n")
     }
 }
 private struct Report: Decodable {
@@ -72,6 +90,7 @@ private struct Report: Decodable {
     var allowance:String? = nil
     var linked:Bool? = nil
     var previousWindow:Bool? = nil
+    var authRequired:Bool? = nil
     var profileOptions:[String]? = nil
     var slot:Int? = nil
     var accountSlots:[Int]? = nil
@@ -93,9 +112,14 @@ private struct Report: Decodable {
 private struct RewardItem:Decodable,Identifiable {
     var id:String,name:String,kind:String,title:String,state:String,detail:String
     var checkedAt:Double? = nil
-    var nextCheckAt:Double? = nil
     var claimed:Bool? = nil
     var claimable:Int? = nil
+    var confirmed:Bool {state=="checked" || (state=="claimed" && claimed==true)}
+    var daily:Bool {kind=="daily"}
+    func current(at now:Date)->Bool {
+        guard let checkedAt else{return false}
+        return Calendar.autoupdatingCurrent.isDate(now,inSameDayAs:Date(timeIntervalSince1970:checkedAt))
+    }
 }
 private struct RewardSnapshot:Decodable { let checkedAt:Double; let items:[RewardItem] }
 private let rewardDefaults:[RewardItem] = [
@@ -103,8 +127,8 @@ private let rewardDefaults:[RewardItem] = [
     RewardItem(id:"minimaxDaily",name:"MiniMax Code",kind:"daily",title:"每日签到",state:"unchecked",detail:"尚未检查"),
     RewardItem(id:"zcodeRewards",name:"ZCode",kind:"event",title:"奖励任务",state:"unchecked",detail:"尚未检查")
 ]
-private func stamp(_ date: Date,_ format: String = "HH:mm") -> String {
-    let f=DateFormatter();f.locale=Locale(identifier:"zh_CN");f.timeZone = .autoupdatingCurrent;f.dateFormat=format;return f.string(from:date)
+private func stamp(_ date: Date,_ format: String = "HH:mm",zone:String?=nil) -> String {
+    let f=DateFormatter();f.locale=Locale(identifier:"zh_CN");f.timeZone=zone.flatMap{TimeZone(identifier:$0)} ?? .autoupdatingCurrent;f.dateFormat=format;return f.string(from:date)
 }
 private func verifiedAt(_ r:Report)->String {
     let f=DateFormatter();f.locale=Locale(identifier:"zh_CN")
@@ -217,20 +241,22 @@ private enum ProfileCleanup {
         languageChanged?(language)
     }
     @Published var draft=Monitor.saved
+    @Published var draftAuto=false
     @Published var confirmReset=false
     var shared:Bool { allowed.contains("sharedChrome") }
     var web:Bool { enabled.contains(where:{$0.browser}) }
     func hasGroup(_ group:String)->Bool { !allowed.isDisjoint(with:related(group)) }
     var canEdit:Bool { jobs.isEmpty && accountJobs.isEmpty && running.isEmpty && rewardJob==nil }
     var hasWindows:Bool { !channels.isEmpty }
-    func privacy(){draft=allowed;confirmReset=false;editingPrivacy=true}
-    func cancelPrivacy(){confirmReset=false;draft=allowed;editingPrivacy=allowed.isEmpty}
+    func privacy(){draft=allowed;draftAuto=auto;confirmReset=false;editingPrivacy=true}
+    func cancelPrivacy(){confirmReset=false;draft=allowed;draftAuto=auto;editingPrivacy=allowed.isEmpty}
     func applyPrivacy(){
         guard canEdit else {toast("请等当前任务结束后再保存");return}
-        let known=Set(Source.list.map(\.id)+rewardDefaults.map(\.id)+["sharedChrome"])
+        let known=Set(Source.list.map(\.id)+rewardDefaults.map(\.id)+["sharedChrome","backgroundProfiles"])
         var next=draft.intersection(known)
         if !next.contains("sharedChrome") {next.subtract(Source.sharedOnly)}
-        if next.subtracting(["sharedChrome"]).isEmpty {next=[]}
+        if next.isDisjoint(with:googleIDs+openaiIDs) {next.remove("backgroundProfiles")}
+        if next.subtracting(["sharedChrome","backgroundProfiles"]).isEmpty {next=[]}
         let changed=next.symmetricDifference(allowed)
         allowed=next;draft=next;UserDefaults.standard.set(next.sorted(),forKey:Self.consentKey)
         for group in ["google","openai"] {
@@ -239,15 +265,21 @@ private enum ProfileCleanup {
                 for item in accounts where item.group==group {channels[item.id]?.close()}
             }
         }
-        for k in changed {reports[k]=nil;lastAttempt[k]=nil}
+        for k in changed {reports[k]=nil;lastAttempt[k]=nil;failures[k]=nil;paused[k]=nil}
+        if changed.contains("backgroundProfiles") {
+            for group in ["google","openai"] where current[group] != nil {resetGroup(group)}
+        }
+        savePauses();restorePausedReports()
         if !allowed.contains("googleBenefits") {setGoogleAlerts(false)}
         for (i,item) in rewardDefaults.enumerated() where !allowed.contains(item.id) {
-            rewards[i]=item;setRewardAuto(item.id,false);rewardDue[item.id]=nil
+            rewards[i]=item;UserDefaults.standard.removeObject(forKey:"checkIn.confirmed."+item.id)
         }
-        if !changed.isEmpty {auto=false;UserDefaults.standard.set(false,forKey:"refresh.v2.auto")}
+        auto=draftAuto && !enabled.isEmpty
+        UserDefaults.standard.set(auto,forKey:"refresh.v2.auto")
         googlePanel=allowed.contains("googleBenefits") || allowed.isDisjoint(with:rewardDefaults.map(\.id))
         editingPrivacy=next.isEmpty;confirmReset=false;scope = enabled.isEmpty && !next.isEmpty ? .rewards : .sources
         notice="";lastManual = .distantPast
+        tick()
     }
     func clearPrivateData(){
         guard confirmReset,editingPrivacy,canEdit,!hasWindows else {toast("请先关闭独立窗口并等检查结束");return}
@@ -261,10 +293,11 @@ private enum ProfileCleanup {
         for k in [Self.consentKey,AppLanguage.key,"refresh.v2.auto","localWebProfiles","activeWeb.openai","activeWeb.google","manualOnly","webOff","googleBenefitAlerts","alerts.v2"] {d.removeObject(forKey:k)}
         language = AppLanguage.saved(in: d)
         languageChanged?(language)
-        for r in rewardDefaults {for prefix in ["autoClaim.","reward.v2."] {d.removeObject(forKey:prefix+r.id)}}
+        for r in rewardDefaults {for prefix in ["autoClaim.","reward.v2.","checkIn.confirmed."] {d.removeObject(forKey:prefix+r.id)}}
         accounts=[];current=[:];sessionState=[:];pendingRemove=nil;renameID=nil;nickname=""
-        resetGroup("google");resetGroup("openai");reports=[:];lastAttempt=[:];verifiedSessions=[]
-        rewards=rewardDefaults;rewardAuto=[:];rewardDue=[:];rewardLoaded=false;googleAlerts=false
+        resetGroup("google");resetGroup("openai");reports=[:];lastAttempt=[:];closedProfiles=[];returned=[]
+        failures=[:];paused=[:];draftAuto=false;d.removeObject(forKey:Self.pauseKey)
+        rewards=rewardDefaults;googleAlerts=false
         allowed=[];draft=[];auto=false;scope = .all;confirmReset=false;googlePanel=true
         // Reset must never register a login item, even if macOS changed its state.
         var loginWarning=false
@@ -296,35 +329,41 @@ private enum ProfileCleanup {
         accounts[idx].alias=name.isEmpty ? nil : name;storeAccounts();renameID=nil;nickname=""
     }
     private var channels:[UUID:AccountChannel]=[:]
-    private var verifiedSessions=Set<UUID>()
+    private var closedProfiles=Set<UUID>()
+    private var returned=Set<UUID>()
     private var accountJobs:[UUID:UUID]=[:]
     private func storeAccounts(){
         if let raw=try? JSONEncoder().encode(accounts){UserDefaults.standard.set(raw,forKey:"localWebProfiles")}
     }
     func selectedAccount(_ group:String)->WebIdentity?{accounts.first{$0.group==group && $0.id==current[group]}}
     private func resetGroup(_ group:String){
-        for id in related(group){reports.removeValue(forKey:id);lastAttempt.removeValue(forKey:id);owner.removeValue(forKey:id);running.remove(id)}
+        for id in related(group){reports.removeValue(forKey:id);lastAttempt.removeValue(forKey:id);owner.removeValue(forKey:id);running.remove(id);failures[id]=nil}
         if group=="google" {googleSlot=nil;announced.removeAll()}
         pinned[group]=nil;pendingRemove=nil;renameID=nil;nickname=""
+        restorePausedReports()
     }
     private func changeGroup(_ group:String,_ item:WebIdentity?){
+        if let old=current[group] {returned.remove(old)}
+        for id in related(group){paused[id]=nil}
+        savePauses()
         resetGroup(group);current[group]=item?.id
         UserDefaults.standard.set(item?.id.uuidString,forKey:"activeWeb."+group)
     }
     func addAccount(_ group:String){
-        guard !editingPrivacy,hasGroup(group), ["google","openai"].contains(group) else{return}
+        guard !editingPrivacy,hasGroup(group),!busy(group),["google","openai"].contains(group) else{return}
         let numbers=Set(accounts.filter{$0.group==group}.map(\.number))
         guard let i=(1...99).first(where:{!numbers.contains($0)}) else {toast("请先移除不再使用的账号");return}
         let item=WebIdentity(id:UUID(),group:group,number:i)
         accounts.append(item);storeAccounts();loginAccount(item)
     }
     func loginAccount(_ item:WebIdentity,showLogin:Bool=true){
-        guard !editingPrivacy,hasGroup(item.group),accounts.contains(item) else{return}
+        guard !editingPrivacy,hasGroup(item.group),accounts.contains(item),!busy(item.group) else{return}
         if current[item.group]==item.id && !showLogin && channels[item.id] != nil {return}
         changeGroup(item.group,item)
+        closedProfiles.remove(item.id)
         if let ch=channels[item.id] {
-            if showLogin {verifiedSessions.remove(item.id);_ = ch.send(["action":"login"]);sessionState[item.id]="登录后点核对"}
-            else if auto && ch.ready && verifiedSessions.contains(item.id) {checkAccount(item.group)}
+            if showLogin {_ = ch.send(["action":"login"]);sessionState[item.id]=auto ? "等待登录" : "登录后点核对"}
+            if auto && ch.ready {refresh(one:pair(item.group))}
             return
         }
         guard let channel=AccountChannel(item) else{sessionState[item.id]="缺少 Node";return}
@@ -333,7 +372,7 @@ private enum ProfileCleanup {
             try channel.start{[weak self,weak channel] msg in
                 guard let self,let channel,self.channels[item.id]===channel else{return}
                 guard let msg else {
-                    self.channels[item.id]=nil;self.verifiedSessions.remove(item.id)
+                    self.channels[item.id]=nil;self.closedProfiles.insert(item.id);self.returned.remove(item.id)
                     self.sessionState[item.id]=(channel.ready || channel.closing) ? "已关闭 · 点打开重连" : "打开失败 · 检查 Chrome"
                     for id in self.accountJobs.filter({$0.value==item.id}).map(\.key){self.accountJobs[id]=nil;self.finish(id,self.related(item.group))}
                     if self.current[item.group]==item.id{self.resetGroup(item.group)}
@@ -341,24 +380,39 @@ private enum ProfileCleanup {
                 }
                 if msg.event=="ready" {
                     guard !channel.closing else{if channel.process.isRunning{channel.process.terminate()};return}
-                    channel.ready=true;self.sessionState[item.id]="登录后点核对"
-                    if self.current[item.group]==item.id {self.resetGroup(item.group)}
+                    channel.ready=true;self.sessionState[item.id]=self.auto ? "核对中…" : "登录后点核对"
+                    if self.current[item.group]==item.id {
+                        self.resetGroup(item.group)
+                        if self.auto {self.refresh(one:self.pair(item.group))}
+                    }
+                    return
+                }
+                if msg.event=="returned" {
+                    guard self.auto,!self.editingPrivacy,channel.ready,self.current[item.group]==item.id else{return}
+                    self.returned.insert(item.id);self.resumeAfterLogin(item)
                     return
                 }
                 if msg.event=="failed" {self.toast("请核对独立窗口和页面状态");return}
                 guard let job=msg.job,self.accountJobs[job]==item.id else{return}
-                if msg.event=="done" {self.accountJobs[job]=nil;self.finish(job,self.related(item.group));return}
+                if msg.event=="done" {self.accountJobs[job]=nil;self.finish(job,self.related(item.group));self.resumeAfterLogin(item);return}
                 if msg.event=="report",var r=msg.report,self.current[item.group]==item.id,self.owner[r.id]==job,self.related(item.group).contains(r.id){
                     r.sessionScope=item.id.uuidString;r.profileOptions=[]
                     self.accept(r,job)
-                    if r.id=="chatgpt" || r.id=="gemini" {self.sessionState[item.id]=r.useful ? "网页已核对 · "+stamp(r.date) : (r.error ?? "网页待核实")}
+                    self.sessionState[item.id]=r.useful ? "网页已核对 · "+stamp(r.date) : (r.error ?? "网页待核实")
                 }
             }
         }catch{channels[item.id]=nil;sessionState[item.id]="无法打开登录窗口"}
     }
+    private func pair(_ group:String)->String {group=="google" ? "googlePair" : "openaiPair"}
+    private func resumeAfterLogin(_ item:WebIdentity){
+        guard !busy(item.group),returned.remove(item.id) != nil,auto,!editingPrivacy,
+              current[item.group]==item.id,online(item) else{return}
+        // Exactly one read following a visible sign-in redirect, never a retry timer.
+        refresh(force:true,one:pair(item.group))
+    }
     func checkAccount(_ group:String){
         guard !editingPrivacy,hasGroup(group),!busy(group) else{return}
-        refresh(force:true,one:group=="google" ? "googlePair" : "openaiPair",align:true)
+        refresh(force:true,one:pair(group),align:true)
     }
     func closeAccount(_ item:WebIdentity){
         guard !busy(item.group) else{return}
@@ -379,7 +433,7 @@ private enum ProfileCleanup {
         guard let ch=channels[id],ch.ready,ch.send(["action":"read","ids":ids,"job":job.uuidString]) else{
             for key in ids {reports[key] = .failed(key,"请在「来源」打开独立账号");lastAttempt[key]=Date()};return
         }
-        verifiedSessions.insert(id)
+
         running.formUnion(ids);accountJobs[job]=id;for key in ids{owner[key]=job}
         DispatchQueue.main.asyncAfter(deadline:.now()+68){[weak self] in
             guard let self,self.accountJobs.removeValue(forKey:job) != nil else{return}
@@ -409,7 +463,7 @@ private enum ProfileCleanup {
     private let googleIDs=["googleBenefits","geminiAPI","gemini"]
     private let openaiIDs=["openaiAPI","chatgpt"]
     func related(_ group:String)->[String]{group=="google" ? googleIDs : openaiIDs}
-    func busy(_ group:String)->Bool{!running.isDisjoint(with:related(group))}
+    func busy(_ group:String)->Bool{!running.isDisjoint(with:related(group)) || backgroundJobs.values.contains(group)}
     func groupReport(_ group:String)->Report?{
         related(group).compactMap{reports[$0]}.filter{$0.profileOptions != nil}.max{$0.checkedAt<$1.checkedAt}
     }
@@ -428,12 +482,12 @@ private enum ProfileCleanup {
     func showGoogle(){
         guard auto,!editingPrivacy,allowed.contains("googleBenefits"),!audit,!busy("google") else{return}
         if googleCheckDue(at:Date()) {
-            refresh(force:true,googleOnly:true)
+            refresh(googleOnly:true)
         }
     }
 
     func googleCheckDue(at time:Date) -> Bool {
-        googleIDs.filter {allowed.contains($0)}.contains {id in
+        googleIDs.filter {allowed.contains($0) && paused[$0]==nil}.contains {id in
             guard let checked=lastAttempt[id] else{return true}
             return checked > time || time.timeIntervalSince(checked)>60
         }
@@ -443,13 +497,78 @@ private enum ProfileCleanup {
     var audit=CommandLine.arguments.contains("--verify-grants")
     @Published var rewards = rewardDefaults
     @Published var rewardRunning = Set<String>()
-    @Published var rewardLoaded = false
-    @Published var rewardAuto:[String:Bool] = Dictionary(uniqueKeysWithValues: ["workbuddyDaily","minimaxDaily","zcodeRewards"].map { ($0, Monitor.saved.contains($0) && UserDefaults.standard.bool(forKey:"reward.v2."+$0)) })
     private var rewardJob:Process?
-    private var rewardDue:[String:Double]=[:]
-    private var lastRewardAt=Date.distantPast
+    var pendingCheckIns:[RewardItem] {rewards.filter{allowed.contains($0.id) && $0.daily && !$0.confirmed}}
+    func updateCheckInDay(_ time:Date){
+        for (i,item) in rewardDefaults.enumerated() where item.daily && allowed.contains(item.id) {
+            if rewards[i].current(at:time) {continue}
+            let key="checkIn.confirmed."+item.id
+            let checkedAt=UserDefaults.standard.double(forKey:key)
+            if checkedAt>0 && Calendar.autoupdatingCurrent.isDate(time,inSameDayAs:Date(timeIntervalSince1970:checkedAt)) {
+                var receipt=item;receipt.state="checked";receipt.detail="本机今日已确认签到";receipt.checkedAt=checkedAt
+                rewards[i]=receipt
+            } else if rewards[i].checkedAt != nil || checkedAt>0 {
+                rewards[i]=item;UserDefaults.standard.removeObject(forKey:key)
+            }
+        }
+    }
     private var jobs:[UUID:Process]=[:]
+    private var backgroundJobs:[UUID:String]=[:]
     private var lastAttempt:[String:Date]=[:]
+    private static let pauseKey="sync.v2.paused"
+    private(set) var paused=(UserDefaults.standard.dictionary(forKey:Monitor.pauseKey) as? [String:Double] ?? [:]).filter{Monitor.saved.contains($0.key)}
+    private var failures=[String:Int]()
+    private func savePauses(){
+        if paused.isEmpty {UserDefaults.standard.removeObject(forKey:Self.pauseKey)}
+        else {UserDefaults.standard.set(paused,forKey:Self.pauseKey)}
+    }
+    private func restorePausedReports(){
+        for source in enabled where reports[source.id]==nil {
+            guard let time=paused[source.id] else{continue}
+            var r=Report(id:source.id,checkedAt:time,rows:nil,sub:nil,note:nil,error:"同步已暂停，验证后单独刷新",stale:nil)
+            r.authRequired=true;reports[source.id]=r
+        }
+    }
+    // Persist only the blocked source and attempt time, never a balance or browser identity.
+    func record(_ report:Report){
+        let id=report.id
+        guard enabled.contains(where:{$0.id==id}) else{return}
+        lastAttempt[id]=Date()
+        if report.authRequired==true {paused[id]=report.checkedAt;savePauses()}
+        else if paused.removeValue(forKey:id) != nil {savePauses()}
+        failures[id]=report.error == nil ? nil : min(5,(failures[id] ?? 0)+1)
+        reports[id]=report
+    }
+    func due(_ source:Source,at time:Date,opening:Bool=false,benefits:Bool=false)->Bool {
+        let id=source.id
+        if let blocked=paused[id] {
+            // A new CLI authorization can resume that one source. Never read the file.
+            guard id=="grok",let attrs=try? FileManager.default.attributesOfItem(atPath:FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".grok/auth.json").path),
+                  let modified=attrs[.modificationDate] as? Date else{return false}
+            return floor(modified.timeIntervalSince1970)>blocked && modified<=time
+        }
+        guard let old=reports[id] else{return true}
+        let age=time.timeIntervalSince(old.date)
+        if age<0 {return true}
+        if let error=old.error {
+            if error=="读取受限，稍后再试" {return age>=1800}
+            if ["查询超时","未连接 Chrome 9222","接口暂不可用","本次读取失败","页面未返回额度","用量页加载超时"].contains(error){
+                let backoff=[60.0,120,240,480,900]
+                return age>=min(source.interval,backoff[(failures[id] ?? 1)-1])
+            }
+            return age >= (old.absent ? 300 : source.interval)
+        }
+        if old.stale==true || old.previousWindow==true {return age>=source.interval}
+        // A window crossing warrants one prompt refresh, not a once-a-minute loop
+        // if the server continues to publish the previous window.
+        if old.rows?.contains(where:{$0.unavailable != true && !$0.expired(old.date) && $0.expired(time)})==true {return true}
+        if benefits {return age>60}
+        return age >= (opening && old.useful ? 90 : source.interval)
+    }
+    func canResume(_ item:WebIdentity)->Bool {
+        auto && !editingPrivacy && allowed.contains("backgroundProfiles") && hasGroup(item.group) &&
+            selectedAccount(item.group)?.id==item.id && !closedProfiles.contains(item.id) && !opened(item)
+    }
     private var owner:[String:UUID]=[:]
     private var timer: Timer?
     private var lastManual=Date.distantPast
@@ -470,12 +589,13 @@ private enum ProfileCleanup {
         for group in ["google","openai"] {
             if let raw=UserDefaults.standard.string(forKey:"activeWeb."+group),let v=UUID(uuidString:raw),accounts.contains(where:{$0.id==v && $0.group==group}) {current[group]=v}
         }
-        if auto && !editingPrivacy {refresh(force:true,align:false)}
+        for item in rewardDefaults {UserDefaults.standard.removeObject(forKey:"reward.v2."+item.id)}
+        restorePausedReports()
+        updateCheckInDay(now)
+        if auto && !editingPrivacy {refresh()}
         timer=Timer.scheduledTimer(withTimeInterval:15,repeats:true){ [weak self] _ in Task { @MainActor in self?.tick() } };timer?.tolerance=2
-        if auto && !audit && (rewardAuto.values.contains(true) || googleAlerts) {requestNotifications()}
-        autoRewardsIfDue()
     }
-    func tick(){now=Date();if auto {refresh()};autoRewardsIfDue()}
+    func tick(){now=Date();updateCheckInDay(now);if auto {refresh()}}
     func stop(){timer?.invalidate();for ch in channels.values {ch.close()};for p in jobs.values where p.isRunning {p.terminate()};if let p=rewardJob,p.isRunning {p.terminate()}}
     func toast(_ text:String){notice=text;tipTimer?.invalidate();tipTimer=Timer.scheduledTimer(withTimeInterval:4,repeats:false){ [weak self] _ in Task { @MainActor in self?.notice="" } }}
     func toggleLogin(){
@@ -485,38 +605,26 @@ private enum ProfileCleanup {
         if SMAppService.mainApp.status == .requiresApproval { toast("请在系统设置中允许登录项");SMAppService.openSystemSettingsLoginItems() }
     }
     func toggleAuto(){
-        guard !editingPrivacy,!allowed.isEmpty else{return}
+        guard !editingPrivacy,!enabled.isEmpty else{return}
         auto.toggle();UserDefaults.standard.set(auto,forKey:"refresh.v2.auto")
-        if auto && !audit && (rewardAuto.values.contains(true) || googleAlerts) {requestNotifications()}
-        toast(auto ? "已开启自动刷新" : "手动刷新 · 暂停定时检查和自动领取");tick()
+        toast(auto ? "已开启自动刷新" : "已暂停自动同步");tick()
     }
-    func manual(){ guard !refreshDisabled else{return};lastManual=Date();refresh(force:true,align:true) }
+    func manual(){
+        guard !refreshDisabled else{return}
+        lastManual=Date();refresh(force:true,align:true)
+        if running.isEmpty && !paused.isEmpty {toast("请在验证后单独刷新暂停的来源")}
+    }
     func refresh(force:Bool=false,onlyWeb:Bool=false,opening:Bool=false,one:String?=nil,align:Bool=false,googleOnly:Bool=false){
         now=Date()
-        guard !editingPrivacy,!allowed.isEmpty else{return}
+        guard !editingPrivacy,!allowed.isEmpty,force || auto else{return}
         var requested=enabled.filter { s in
             if googleOnly && !googleIDs.contains(s.id) {return false}
             if let filter=one,filter != s.id && !(filter=="googlePair" && googleIDs.contains(s.id)) && !(filter=="openaiPair" && openaiIDs.contains(s.id)){return false}
             if running.contains(s.id) || (onlyWeb && !s.browser) {return false}
-            guard !force,let old=reports[s.id] else {return true}
-            if old.previousWindow==true, let tried=lastAttempt[s.id],now.timeIntervalSince(tried)<(opening ? 90 : s.interval){return false}
-            let age=now.timeIntervalSince(old.date)
-            if age<0 {return true}
-            if s.grant || s.id=="chatgpt" || s.id=="googleBenefits" {
-                if old.error != nil || old.stale == true {return age >= (opening ? 45 : s.interval)}
-            }
-            if old.absent {return age >= (opening ? 30 : 300)}
-            // Retry a failed Grok probe after sign-in. Only stat the CLI file; never read its contents.
-            if (s.id=="grok" || s.id=="grokWeb"), let failure=old.error, !failure.contains("受限") {
-                if s.id=="grok", let attrs=try? FileManager.default.attributesOfItem(atPath:FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".grok/auth.json").path),
-                   let modified=attrs[.modificationDate] as? Date, modified > old.date {return true}
-                return age >= (opening ? 12 : 300)
-            }
-            if old.error?.contains("未授权")==true {return age>=1800}
-            let needsLogin=old.error?.contains("登录")==true || old.error?.contains("过期")==true
-            if needsLogin { return age >= 1800 }
-            if old.rows?.contains(where:{$0.expired(now)})==true && age>60 {return true}
-            return age >= (opening && (!s.browser || s.id=="grokWeb") && old.useful ? 90 : s.interval)
+            // Refresh-all is not permission to reopen a blocked login flow. A
+            // targeted check or a detected login return is an explicit retry.
+            if force && (one != nil || paused[s.id]==nil) {return true}
+            return due(s,at:now,opening:opening,benefits:googleOnly)
         }.map(\.id)
         // Never route an explicitly selected profile to the shared browser, even if offline.
         for group in ["google","openai"] {
@@ -529,15 +637,24 @@ private enum ProfileCleanup {
                 continue
             }
             requested.removeAll{related(group).contains($0)}
-            if !busy(group) && (force || verifiedSessions.contains(active)) {managedRead(group,active,own)}
-            else if force && !own.isEmpty {toast("该账号正在核对，请稍候")}
+            guard !own.isEmpty else{continue}
+            if busy(group) {if force {toast("该账号正在核对，请稍候")};continue}
+            if let item=selectedAccount(group),canResume(item){
+                launch(own,args:["--sync-account",group,active.uuidString],profile:item)
+            }else if channels[active]==nil || channels[active]?.ready==true {
+                managedRead(group,active,own)
+            }
         }
-        let ids=requested
-        if ids.isEmpty{return}
-        guard let p=Worker.job(["--menu"] + (align || one != nil ? ["--align"] : []) + ids) else {for id in ids {reports[id] = .failed(id,"未找到 Node 或数据组件")};return}
-        configure(p)
+        // Background updates (including a sign-in return) never activate a window.
+        launch(requested,args:["--menu"] + (align ? ["--align"] : []))
+    }
+    private func launch(_ ids:[String],args:[String],profile:WebIdentity?=nil){
+        guard !ids.isEmpty else{return}
+        guard let p=Worker.job(args+ids) else {for id in ids {record(.failed(id,"未找到 Node 或数据组件"))};return}
+        if profile==nil {configure(p)}
         let jobID=UUID(), pipe=Pipe();p.standardOutput=pipe
-        do {try p.run()} catch {for id in ids {reports[id] = .failed(id,"无法启动查询")};return}
+        do {try p.run()} catch {for id in ids {record(.failed(id,"无法启动查询"))};return}
+        if let profile {backgroundJobs[jobID]=profile.group;sessionState[profile.id]="核对中…"}
         running.formUnion(ids);jobs[jobID]=p;for id in ids {owner[id]=jobID}
         DispatchQueue.global(qos:.utility).asyncAfter(deadline:.now()+62){ if p.isRunning {p.terminate()} }
         DispatchQueue.global(qos:.utility).async { [weak self] in
@@ -548,29 +665,41 @@ private enum ProfileCleanup {
                 if buffer.count>262144 {p.terminate();break}
                 while let newline=buffer.firstIndex(of:10){
                     let line=Data(buffer[..<newline]);buffer.removeSubrange(...newline)
-                    if let item=try? JSONDecoder().decode(Report.self,from:line),ids.contains(item.id){
+                    if let item=try? JSONDecoder().decode(Report.self,from:line),ids.contains(item.id),profile==nil || item.sessionScope==profile?.id.uuidString {
                         DispatchQueue.main.async { [weak self] in self?.accept(item,jobID) }
                     }
                 }
             }
-            p.waitUntilExit();DispatchQueue.main.async { [weak self] in self?.finish(jobID,ids) }
+            p.waitUntilExit();DispatchQueue.main.async { [weak self] in
+                guard let self else{return}
+                self.backgroundJobs[jobID]=nil
+                if let profile,ids.contains(where:{self.owner[$0]==jobID}) {
+                    // Failed or locked profile: do not repeatedly relaunch Chrome.
+                    self.closedProfiles.insert(profile.id)
+                    self.sessionState[profile.id]="已关闭 · 点打开重连"
+                }else if let profile {
+                    let results=ids.compactMap{self.reports[$0]}
+                    let verified=results.first(where:{$0.useful}).map{"网页已核对 · "+stamp($0.date)}
+                    self.sessionState[profile.id]=results.first(where:{$0.authRequired==true})?.error ?? verified ?? results.first?.error
+                }
+                self.finish(jobID,ids)
+            }
         }
     }
     private func accept(_ report:Report,_ job:UUID){
         guard (jobs[job] != nil || accountJobs[job] != nil), owner[report.id]==job else{return}
         owner.removeValue(forKey:report.id)
         if enabled.contains(where:{$0.id==report.id}) {
-            lastAttempt[report.id]=Date()
             // Never show a previous balance after an account or window mismatch.
             if googleIDs.contains(report.id) || openaiIDs.contains(report.id) {
                 let group=googleIDs.contains(report.id) ? "google" : "openai"
                 for id in related(group) where id != report.id {
-                    if let old=reports[id],old.sessionScope != report.sessionScope || old.slot != report.slot {
+                    if let old=reports[id],old.sessionScope != nil || old.useful,old.sessionScope != report.sessionScope || old.slot != report.slot {
                         reports.removeValue(forKey:id);lastAttempt.removeValue(forKey:id)
                     }
                 }
             }
-            reports[report.id]=report
+            record(report);restorePausedReports()
             if googleAlerts && !audit && (report.id=="googleBenefits" || report.id=="geminiAPI") && report.error==nil && report.stale != true {
                 var offers=(report.rows ?? []).filter{$0.offer==true}.map(\.label)
                 if report.offer==true {offers.append("AI Studio 月赠")}
@@ -581,7 +710,7 @@ private enum ProfileCleanup {
     }
     private func finish(_ job:UUID,_ ids:[String]){
         jobs.removeValue(forKey:job)
-        for id in ids where owner[id] == job {owner.removeValue(forKey:id);running.remove(id);if enabled.contains(where:{$0.id==id}){reports[id] = .failed(id,"本次读取失败")}}
+        for id in ids where owner[id] == job {owner.removeValue(forKey:id);running.remove(id);record(.failed(id,"本次读取失败"))}
         now=Date()
     }
     private func requestNotifications(){UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound]){_,_ in}}
@@ -589,83 +718,49 @@ private enum ProfileCleanup {
         let c=UNMutableNotificationContent();c.title=language.text(title);c.body=language.text(body)
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier:UUID().uuidString,content:c,trigger:nil))
     }
-    func rewardAutoOn(_ id:String)->Bool { allowed.contains(id) && rewardAuto[id]==true }
-    func setRewardAuto(_ id:String,_ on:Bool){
-        guard !on || (allowed.contains(id) && !editingPrivacy) else{return}
-        var next=rewardAuto;next[id]=on;rewardAuto=next
-        UserDefaults.standard.set(on,forKey:"reward.v2."+id)
-        if on {rewardDue[id]=0;if auto {requestNotifications();checkRewards(auto:true,ids:[id])}else{toast("手动模式已暂停自动领取")}}
-    }
-    private func replaceReward(_ item:RewardItem){
-        let old=rewards.first(where:{$0.id==item.id})
-        if let i=rewards.firstIndex(where:{$0.id==item.id}){rewards[i]=item}else{rewards.append(item)}
-        if let due=item.nextCheckAt {rewardDue[item.id]=due}
-        if old?.checkedAt != nil, old?.state != item.state, item.state=="claimable" || item.claimed==true {
-            notify(item.claimed==true ? "已领取 "+item.name : item.name+" 有新奖励",item.detail)
+    // No timer, menu-open or tab change may start a desktop client. Only an
+    // explicit action from one authorized row can reach this helper.
+    func checkReward(_ id:String,claim:Bool){
+        guard !editingPrivacy,!audit,rewardJob==nil,allowed.contains(id),
+              let template=rewardDefaults.first(where:{$0.id==id}) else{return}
+        func failed(_ message:String){
+            var result=template;result.state="error";result.detail=message;result.checkedAt=Date().timeIntervalSince1970
+            replaceReward(result)
         }
-    }
-    func ensureRewards(force:Bool=false){
-        guard !audit,rewardJob==nil,(force || auto) else{return}
-        if rewardLoaded && !force && now.timeIntervalSince(lastRewardAt)<300{return}
-        checkRewards(auto:false,ids:rewardDefaults.map(\.id))
-    }
-    func claimReward(_ id:String){checkRewards(auto:false,ids:[id],claim:id)}
-    func refreshRewards(_ id:String){checkRewards(auto:false,ids:[id])}
-    private func checkRewards(auto:Bool,ids:[String],claim:String?=nil){
-        guard !editingPrivacy,!audit,rewardJob==nil,(!auto || self.auto) else{return}
-        let target=ids.filter { id in allowed.contains(id) && rewardDefaults.contains { $0.id==id } && (!auto || rewardAutoOn(id)) }
-        guard !target.isEmpty else{return}
-        var args:[String]
-        if let claim {guard target == [claim] else{return};args=["claim",claim]}
-        else {
-            args=[auto ? "auto" : "status"]
-            if auto {args.append("--allow="+target.filter{rewardAutoOn($0)}.joined(separator:","))}
-            args+=target
-        }
-        guard let p=Worker.rewardsJob(args) else {
-            for id in target { if let old=rewards.first(where:{$0.id==id}){var v=old;v.state="error";v.detail="未找到领取组件";v.checkedAt=now.timeIntervalSince1970;replaceReward(v)} }
-            rewardLoaded=true;return
-        }
+        guard let p=Worker.rewardsJob([claim ? "claim" : "status",id]) else {failed("未找到领取组件");return}
         let pipe=Pipe();p.standardOutput=pipe
-        do{try p.run()}catch{
-            for id in target {if let old=rewards.first(where:{$0.id==id}){var v=old;v.state="error";v.detail="无法启动领取检查";v.checkedAt=now.timeIntervalSince1970;replaceReward(v)}}
-            rewardLoaded=true;return
-        }
-        rewardJob=p;rewardRunning.formUnion(target)
-        DispatchQueue.global(qos:.utility).asyncAfter(deadline:.now()+92){ if p.isRunning {p.terminate()} }
+        do{try p.run()}catch{failed("无法启动领取检查");return}
+        rewardJob=p;rewardRunning.insert(id)
+        DispatchQueue.global(qos:.utility).asyncAfter(deadline:.now()+92){if p.isRunning {p.terminate()}}
         DispatchQueue.global(qos:.utility).async { [weak self] in
             let data=pipe.fileHandleForReading.readDataToEndOfFile();p.waitUntilExit()
             let snap=try? JSONDecoder().decode(RewardSnapshot.self,from:data)
             DispatchQueue.main.async { [weak self] in
                 guard let self else{return}
-                if let snap {
-                    for item in snap.items where target.contains(item.id) && self.allowed.contains(item.id) {self.replaceReward(item)}
-                    self.lastRewardAt=Date()
-                } else {
-                    for id in target {if let old=self.rewards.first(where:{$0.id==id}){var v=old;v.state="error";v.detail="领取检查超时，请重试";v.checkedAt=Date().timeIntervalSince1970;v.nextCheckAt=Date().timeIntervalSince1970+3600;self.replaceReward(v)}}
-                }
-                self.rewardRunning.subtract(target);self.rewardJob=nil;self.rewardLoaded=true;self.now=Date()
+                self.rewardRunning.remove(id);self.rewardJob=nil;self.now=Date()
+                guard p.terminationStatus==0,let snap,snap.items.count==1,let item=snap.items.first,item.id==id,
+                      item.kind==template.kind,item.checkedAt != nil else{failed("领取检查超时，请重试");return}
+                self.replaceReward(item)
             }
         }
     }
-    private func autoRewardsIfDue(){
-        guard !audit,auto,rewardJob==nil else{return}
-        let due=rewards.filter{rewardAutoOn($0.id) && (rewardDue[$0.id] ?? 0) <= now.timeIntervalSince1970 && !rewardRunning.contains($0.id)}.map(\.id)
-        if !due.isEmpty {checkRewards(auto:true,ids:due)}
-    }
-    func openRewardClient(_ id:String){
-        guard !editingPrivacy,allowed.contains(id) else{return}
-        let paths=["workbuddyDaily":"/Applications/WorkBuddy AI.app","minimaxDaily":"/Applications/MiniMax Code.app","zcodeRewards":"/Applications/ZCode.app"]
-        if let path=paths[id] {NSWorkspace.shared.openApplication(at:URL(fileURLWithPath:path),configuration:NSWorkspace.OpenConfiguration()){_,_ in}}
+    func replaceReward(_ item:RewardItem){
+        guard allowed.contains(item.id),let i=rewardDefaults.firstIndex(where:{$0.id==item.id}) else{return}
+        rewards[i]=item
+        if item.daily {
+            let key="checkIn.confirmed."+item.id
+            if item.confirmed && item.current(at:now) {UserDefaults.standard.set(item.checkedAt,forKey:key)}
+            else {UserDefaults.standard.removeObject(forKey:key)}
+        }
     }
     func checkGoogle(){
         guard allowed.contains("googleBenefits") else{return}
-        refresh(force:true,one:"googlePair")
+        refresh(force:true,one:"googlePair",align:true)
     }
     func setGoogleAlerts(_ value:Bool){
         guard !value || allowed.contains("googleBenefits") else{return}
         googleAlerts=value;UserDefaults.standard.set(value,forKey:"alerts.v2")
-        if value {requestNotifications();if auto {checkGoogle()}}
+        if value {requestNotifications();if auto {showGoogle()}}
     }
     func portal(_ key:String,path:String=""){
         let source=["openaiPlan","overview","openaiAPI"].contains(key) ? "openaiAPI" : "googleBenefits"
@@ -813,8 +908,11 @@ private struct QuotaLine:View {
                 Spacer(minLength:0)
                 Text(tr(value)).font(.system(size:14,weight:.semibold)).monospacedDigit().foregroundStyle(color).lineLimit(2)
             }
-            Text(tr(reset.isEmpty ? (n==0 ? "已用完" : "") : reset)).font(.system(size:11.5)).monospacedDigit().foregroundStyle(ink.muted)
-                .lineLimit(2).multilineTextAlignment(.trailing).fixedSize(horizontal:false,vertical:true).frame(width:112,alignment:.trailing)
+            ViewThatFits(in:.horizontal){
+                Text(tr(reset)).fixedSize()
+                Text(row.compactDeadline(now,language)).fixedSize(horizontal:false,vertical:true)
+            }.font(.system(size:11.5)).monospacedDigit().foregroundStyle(ink.muted)
+                .multilineTextAlignment(.trailing).frame(width:124,alignment:.trailing)
         }.frame(minHeight:21).contentShape(Rectangle()).help(description).accessibilityElement(children:.ignore).accessibilityLabel(description)
     }
 }
@@ -853,7 +951,7 @@ private struct Panel: View {
             HStack(spacing:6){
                 Text(google ? "Gemini / Google" : "ChatGPT / OpenAI").font(.system(size:14,weight:.semibold)).foregroundStyle(ink.heading)
                 Spacer()
-                Button(tr("＋ 添加账号")){data.addAccount(group)}.controlSize(.small).disabled(items.contains{data.sessionState[$0.id]=="正在打开…"}).help(tr("新建独立 Chrome 资料并打开官网，由你手动登录"))
+                Button(tr("＋ 添加账号")){data.addAccount(group)}.controlSize(.small).disabled(busy || items.contains{data.sessionState[$0.id]=="正在打开…"}).help(tr("新建独立 Chrome 资料并打开官网，由你手动登录"))
             }
             if data.shared {
             HStack{
@@ -866,12 +964,12 @@ private struct Panel: View {
             ForEach(items){item in
                 let chosen=data.current[group]==item.id
                 HStack(spacing:6){
-                    Button {data.loginAccount(item,showLogin:false)}label:{Label(item.alias ?? tr(item.label),systemImage:chosen ? "checkmark.circle.fill" : "circle").lineLimit(1).frame(maxWidth:110,alignment:.leading)}.buttonStyle(.plain).foregroundStyle(chosen ? ink.teal : ink.muted).disabled(busy && chosen)
+                    Button {data.loginAccount(item,showLogin:false)}label:{Label(item.alias ?? tr(item.label),systemImage:chosen ? "checkmark.circle.fill" : "circle").lineLimit(1).frame(maxWidth:110,alignment:.leading)}.buttonStyle(.plain).foregroundStyle(chosen ? ink.teal : ink.muted).disabled(busy)
                     Button {data.renameID=item.id;data.nickname=item.alias ?? "";data.pendingRemove=nil} label:{Image(systemName:"pencil")}.buttonStyle(.plain).help(tr("设置本机昵称"))
                     Text(tr(data.sessionState[item.id] ?? "未打开")).help(tr(data.sessionState[item.id] ?? "未打开")).lineLimit(1).truncationMode(.tail).font(.system(size:11)).foregroundStyle(ink.muted)
                     Spacer(minLength:0)
                     Button(tr(data.opened(item) ? "登录" : "打开")){data.loginAccount(item)}.controlSize(.small).disabled(busy)
-                    if chosen && data.online(item){Button(tr(busy ? "核对中…" : "核对")){data.checkAccount(group)}.controlSize(.small).disabled(busy)}
+                    if chosen && (data.online(item) || data.canResume(item)){Button(tr(busy ? "核对中…" : "核对")){data.checkAccount(group)}.controlSize(.small).disabled(busy)}
                     if data.opened(item){Button {data.closeAccount(item)} label:{Image(systemName:"xmark.circle")}.buttonStyle(.plain).help(tr("关闭此独立 Chrome，保留登录资料")).disabled(busy)}
                     else {Button {data.renameID=nil;data.pendingRemove=item.id} label:{Image(systemName:"trash")}.buttonStyle(.plain).help(tr("移除独立资料…")).disabled(busy)}
                 }.font(.system(size:12))
@@ -967,7 +1065,8 @@ private struct Panel: View {
                 if let rows=r?.rows,!rows.isEmpty {
                     ForEach(rows.indices,id:\.self){ i in
                         let m=rows[i]
-                        benefitLine(m.label,m.value ?? "待核实",m.action ?? "查看",m.target ?? "perks",m.offer==true,m.path ?? "");line
+                        let detail=(m.value ?? "待核实")+(m.hasQuota==true ? " · "+m.resetLabel(data.now) : "")
+                        benefitLine(m.label,detail,m.action ?? "查看",m.target ?? "perks",m.offer==true,m.path ?? "");line
                     }
                     if let note=r?.note,!note.isEmpty {Text(tr(note)).font(.caption).foregroundStyle(ink.warning).padding(6)}
                 }else{
@@ -982,15 +1081,14 @@ private struct Panel: View {
     private var rewardsView: some View {
         VStack(spacing:0){
             HStack{
-                Text(tr("自动领取与监控")).font(.system(size:12,weight:.semibold))
+                Text(tr("签到与活动")).font(.system(size:13,weight:.semibold))
                 Spacer()
-                Button(tr("检查更新")){data.ensureRewards(force:true)}.controlSize(.small).disabled(!data.rewardRunning.isEmpty || data.allowed.isDisjoint(with:rewardDefaults.map(\.id)))
+                Button(tr("管理签到来源")){data.privacy()}.controlSize(.small)
             }.foregroundStyle(ink.muted).padding(.vertical,9)
+            Text(tr("只在你点击时打开对应客户端。没有签到回执时只在这里提示，不会定时重试。"))
+                .font(.system(size:12)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).fixedSize(horizontal:false,vertical:true).padding(.bottom,8)
             line
             ForEach(data.rewards.filter{data.allowed.contains($0.id)}){item in rewardRow(item);line}
-            Button(tr("管理签到来源")){data.privacy()}.padding(.vertical,8)
-            Text(tr("仅检查已授权的客户端。开启自动领取后，将在自动模式下使用客户端当前账号。"))
-                .font(.system(size:11.5)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,8)
             Text(tr("账单与重置券")).font(.system(size:12,weight:.semibold)).foregroundStyle(ink.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.top,3).padding(.bottom,6)
             line
             monitorRow("OpenAI API",detail:openAIDetail(),warn:data.reports["openaiAPI"]?.rows?.allSatisfy{$0.unavailable==true} == true)
@@ -1004,32 +1102,27 @@ private struct Panel: View {
     }
     private func rewardRow(_ item:RewardItem)->some View {
         let running=data.rewardRunning.contains(item.id)
-        let claimable=item.state=="claimable"
-        return VStack(alignment:.leading,spacing:5){
-            HStack(spacing:5){
-                Text(item.name).font(.system(size:13.5,weight:.semibold)).fixedSize()
-                if data.language == .chinese || item.kind != "daily" {
-                    Text(tr(item.kind=="daily" ? "每日" : "活动")).font(.system(size:10.5)).foregroundStyle(ink.muted).fixedSize()
-                }
-                Text(tr(item.title)).font(.system(size:11.5)).foregroundStyle(ink.muted).lineLimit(1)
-                Spacer(minLength:2)
-                Text(tr("自动领取")).font(.system(size:11)).foregroundStyle(ink.muted)
-                Toggle("",isOn:Binding(get:{data.rewardAutoOn(item.id)},set:{data.setRewardAuto(item.id,$0)})).labelsHidden().toggleStyle(.switch).controlSize(.mini)
-                    .help(tr(item.kind=="daily" ? "每天检查；可领取时自动点击官方签到按钮" : "定时检查奖励中心；出现纯赠送可领取按钮时自动领取，其余只提示"))
-                    .accessibilityLabel(tr("自动领取")+" "+item.name)
-                if running {ProgressView().controlSize(.small).frame(width:20,height:22)}
-                else {Button{data.refreshRewards(item.id)}label:{Image(systemName:"arrow.clockwise").font(.system(size:12)).frame(width:20,height:22).contentShape(Rectangle())}.buttonStyle(.plain).foregroundStyle(ink.teal).help(tr("检查 "+item.name))}
+        let unknown=item.daily && item.state=="unchecked"
+        let status=unknown ? "今日签到未确认" : item.detail
+        return HStack(spacing:8){
+            VStack(alignment:.leading,spacing:4){
+                Text(item.name).font(.system(size:13.5,weight:.semibold))
+                Text(tr(running ? "正在检查…" : status)).font(.system(size:12))
+                    .foregroundStyle(item.confirmed ? ink.teal : item.state=="claimable" ? ink.warning : ink.muted)
+                    .fixedSize(horizontal:false,vertical:true)
+                if let t=item.checkedAt {Text(tr("检查于 "+stamp(Date(timeIntervalSince1970:t),"MM/dd HH:mm"))).font(.system(size:11)).foregroundStyle(ink.muted)}
             }
-            HStack(alignment:.center,spacing:8){
-                VStack(alignment:.leading,spacing:3){
-                    Text(tr(running && item.state=="unchecked" ? "正在检查…" : item.detail)).font(.system(size:12)).foregroundStyle(claimable ? ink.warning : ink.muted).fixedSize(horizontal:false,vertical:true).lineLimit(3)
-                    if let t=item.checkedAt {Text(tr("检查于 "+stamp(Date(timeIntervalSince1970:t)))).font(.system(size:11)).foregroundStyle(ink.muted)}
+            Spacer(minLength:2)
+            if running {ProgressView().controlSize(.small)}
+            else {
+                Button(tr("检查")){data.checkReward(item.id,claim:false)}.accessibilityLabel(item.name+" · "+tr("检查"))
+                if item.daily && ["unchecked","claimable"].contains(item.state) {
+                    Button(tr("一键签到")){data.checkReward(item.id,claim:true)}.accessibilityLabel(item.name+" · "+tr("一键签到"))
+                }else if !item.daily && item.state=="claimable" {
+                    Button(data.language == .english ? "Claim" : "领取"){data.checkReward(item.id,claim:true)}
                 }
-                Spacer(minLength:2)
-                if claimable {Button(data.language == .english ? "Claim" : "领取"){data.claimReward(item.id)}.controlSize(.small).buttonStyle(.borderedProminent).disabled(running)}
-                else if item.state=="needs_login" || item.state=="busy" {Button(tr("打开客户端")){data.openRewardClient(item.id)}.controlSize(.small)}
             }
-        }.padding(.vertical,8)
+        }.controlSize(.small).disabled(!data.rewardRunning.isEmpty).padding(.vertical,10)
     }
     private func monitorRow(_ title:String,detail:String,warn:Bool=false)->some View {
         HStack(alignment:.top,spacing:8){
@@ -1044,18 +1137,19 @@ private struct Panel: View {
     }
     private func openAIDetail()->String {
         guard let r=data.reports["openaiAPI"], r.useful else {return "等待账单；只监控，不自动激活或绑定组织"}
-        return [r.previousWindow==true ? "上次核对" : nil,r.net.map{"净余额 "+$0},r.rows?.first.map{$0.label+" · "+$0.display},r.note].compactMap{$0}.filter{!$0.isEmpty}.joined(separator:" · ")
+        return [r.previousWindow==true ? "上次核对" : nil,r.net.map{"净余额 "+$0},r.rows?.first.map{$0.label+" · "+$0.display+" · "+$0.resetLabel(data.now)},r.note].compactMap{$0}.filter{!$0.isEmpty}.joined(separator:" · ")
     }
     private func geminiAPIDetail()->String {
         guard let r=data.reports["geminiAPI"] else {return "等待读取 AI Studio"}
         if r.previousWindow==true {return "上次核对 · "+stamp(r.date)+" · 请重新核对"}
         if r.eligible==nil && r.offer != true {return r.error ?? "金额和领取状态待核实"}
-        let balance=r.eligible.map{"可抵扣 "+$0} ?? "可抵扣金额待核实"
+        let balance=r.eligible.map{"可抵扣 "+$0+" · 截止日期未提供"} ?? "可抵扣金额待核实"
         return balance+(r.offer==true ? " · 有月赠领取入口" : " · 未检测到领取按钮")
     }
     private func codexCouponDetail()->String {
         guard let r=data.reports["codex"],r.useful else {return "等待读取；不自动使用"}
-        if let row=r.rows?.first(where:{$0.label.contains("重置券")}) {return row.display+" · "+row.resetLabel(data.now)+"（不自动使用）"}
+        let passes=(r.rows ?? []).filter{$0.label.contains("重置券") && !$0.expired(data.now)}
+        if !passes.isEmpty {return passes.map{$0.display+" · "+$0.resetLabel(data.now)}.joined(separator:"；")+"（不自动使用）"}
         return "当前未发现重置券"
     }
     private var manualStart:Bool {data.scope == .all && !data.auto && data.reports.isEmpty && data.running.isEmpty}
@@ -1092,7 +1186,7 @@ private struct Panel: View {
                     if data.running.isEmpty {Image(systemName:"arrow.clockwise")}
                     else {ProgressView().controlSize(.small)}
                 }.frame(width:26,height:26).contentShape(Rectangle())
-            }.buttonStyle(.plain).disabled(data.refreshDisabled).keyboardShortcut("r").help(tr("刷新全部额度 ⌘R · 多个 Chrome 资料时短暂切到对应账单窗口")).accessibilityLabel(tr(data.running.isEmpty ? "刷新全部额度" : "正在刷新"))
+            }.buttonStyle(.plain).disabled(data.refreshDisabled).keyboardShortcut("r").help(tr("刷新额度 ⌘R · 跳过需要验证的来源，多个 Chrome 资料时可能短暂切窗")).accessibilityLabel(tr(data.running.isEmpty ? "刷新额度" : "正在刷新"))
                     Menu {
                         Button(tr("隐私与来源…")){data.privacy()}.keyboardShortcut(",")
                 Divider()
@@ -1125,7 +1219,7 @@ private struct Panel: View {
         }.frame(maxWidth:.infinity,alignment:.leading).padding(.top,16).padding(.bottom,6)
     }
     private var privacyPanel:some View {
-        let count=data.draft.subtracting(["sharedChrome"]).count
+        let count=data.draft.subtracting(["sharedChrome","backgroundProfiles"]).count
         return VStack(spacing:0){
             HStack(spacing:10){
                 Horizon().frame(width:34,height:34)
@@ -1142,14 +1236,16 @@ private struct Panel: View {
             ScrollView {
                 VStack(alignment:.leading,spacing:0){
                     Text(tr("允许余光查看哪些额度？")).font(.system(size:19,weight:.semibold)).padding(.bottom,8)
-                    Text(tr("只查询你选中的服务。请求发往对应服务商，余光不设中转服务器。更改授权后切为手动刷新，自动签到另行开启。"))
+                    Text(tr("请求只发往所选服务商。需要登录或验证时，暂停该来源，其他额度继续同步。"))
                         .font(.system(size:13)).foregroundStyle(ink.muted).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
+                    Toggle(tr("自动同步所选额度"),isOn:$data.draftAuto).toggleStyle(.switch).controlSize(.small).padding(.top,10)
                     permissionSection("独立网页登录","在专用 Chrome 窗口自行登录。登录状态保存在本机，默认不连接日常浏览器。")
                     permission("chatgpt","ChatGPT","网页方案与限额")
                     permission("openaiAPI","OpenAI API","平台账单、赠金和订阅关联状态")
                     permission("gemini","Gemini","网页用量与重置时间")
                     permission("geminiAPI","Gemini API","Cloud 赠金和 AI Studio 可抵扣额")
                     permission("googleBenefits","Google 权益","Google One、开发者计划、AI Studio 与账号数量")
+                    permission("backgroundProfiles","后台复用独立登录","自动模式下可用无窗口 Chrome 读取已选独立账号。主动关闭后，本次运行不再重启该账号。")
                     line
                     permissionSection("本机工具与余额","使用你已登录的命令行工具或下列凭据，查询用量或登录状态。余光不会另存密钥。")
                     permission("codex","Codex CLI");permission("agy","Antigravity CLI")
@@ -1157,7 +1253,7 @@ private struct Panel: View {
                     permission("kimi","Kimi Code","读取本机 Kimi Code 凭据，向 Kimi 查询")
                     permission("deepseek","DeepSeek","从 ~/.hermes/.env 读取对应密钥，向 DeepSeek 查询")
                     line
-                    permissionSection("签到与活动","允许启动对应桌面客户端并通过临时本机调试连接检查活动。此处不授权代领。")
+                    permissionSection("签到与活动","只在你点击检查、签到或领取时启动对应客户端，使用临时本机调试连接。不自动打开或代领。")
                     ForEach(rewardDefaults){item in permission(item.id,item.name)}
                     line
                     permissionSection("现有 Chrome · 高级选项","只连接本机已开启的 9222 调试端口。该连接可访问浏览器资料，请只使用可信的专用浏览器，不要转发端口。")
@@ -1177,7 +1273,7 @@ private struct Panel: View {
             }
             line
             HStack{
-                Text(tr(!data.canEdit ? "等待正在运行的检查结束" : data.notice.isEmpty ? (count==0 ? "尚未选择来源" : "已选 \(count) 项 · 随时可撤销") : data.notice))
+                Text(tr(!data.canEdit ? "等待正在运行的检查结束" : data.notice.isEmpty ? (count==0 ? "尚未选择来源" : "已选 \(count) 项 · "+(data.draftAuto ? "自动同步" : "手动刷新")) : data.notice))
                     .font(.system(size:12)).foregroundStyle(ink.muted).fixedSize(horizontal:false,vertical:true)
                 Spacer()
                 Button(tr(count==0 && !data.allowed.isEmpty ? "撤销全部授权" : "允许所选来源")){data.applyPrivacy()}
@@ -1194,7 +1290,7 @@ private struct Panel: View {
         VStack(spacing:0){
             VStack(spacing:10){
                 topBar
-                Picker(tr("类别"),selection:$data.scope){ForEach(Scope.allCases){s in Text(tr(s.rawValue)).tag(s)}}.labelsHidden().pickerStyle(.segmented).tint(ink.selection).controlSize(data.language == .english ? .small : .regular).onChange(of:data.scope){_,_ in data.expanded=false;if data.scope == .rewards {if data.googlePanel {data.showGoogle()} else {data.ensureRewards()}}}
+                Picker(tr("类别"),selection:$data.scope){ForEach(Scope.allCases){s in Text(tr(s.rawValue)).tag(s)}}.labelsHidden().pickerStyle(.segmented).tint(ink.selection).controlSize(data.language == .english ? .small : .regular).onChange(of:data.scope){_,_ in data.expanded=false;if data.scope == .rewards && data.googlePanel {data.showGoogle()}}
             }.padding(.top,12).padding(.horizontal,18).padding(.bottom,12).background(ink.chrome)
             line
             if showGuide {LevelGuide(language:data.language,ink:ink).padding(.horizontal,18).padding(.vertical,8);line}
@@ -1202,6 +1298,21 @@ private struct Panel: View {
                 ScrollView(.vertical){
                     VStack(spacing:0){
                         Color.clear.frame(height:1).id("top")
+                        if data.scope == .all && !data.pendingCheckIns.isEmpty {
+                            Button {data.googlePanel=false;data.scope = .rewards} label:{
+                                HStack(spacing:6){
+                                    Image(systemName:"calendar.badge.clock")
+                                    VStack(alignment:.leading,spacing:3){
+                                        ForEach(data.pendingCheckIns){item in
+                                            Text(item.name+" · "+tr(item.state=="claimable" ? "今日未签到" : "今日签到未确认"))
+                                                .foregroundStyle(item.state=="claimable" ? ink.warning : ink.muted)
+                                        }
+                                    }
+                                    Spacer();Text(tr("查看"));Image(systemName:"chevron.right")
+                                }.font(.system(size:12)).contentShape(Rectangle()).padding(.vertical,8)
+                            }.buttonStyle(.plain).foregroundStyle(ink.teal)
+                            line
+                        }
                         if data.scope == .all && data.enabled.allSatisfy({$0.id=="googleBenefits"}) {
                             VStack(spacing:12){
                                 Text(tr("已选择权益或签到来源")).font(.headline)
@@ -1214,7 +1325,7 @@ private struct Panel: View {
                         else if data.scope == .rewards {
                             Picker(tr("领取方式"),selection:$data.googlePanel){Text(tr("Google 权益")).tag(true);Text(tr("签到与活动")).tag(false)}
                                 .labelsHidden().pickerStyle(.segmented).controlSize(.small).padding(.top,10)
-                                .onChange(of:data.googlePanel){_,google in if google {data.showGoogle()}else{data.ensureRewards()}}
+                                .onChange(of:data.googlePanel){_,google in if google {data.showGoogle()}}
                             if data.googlePanel {googleView} else {rewardsView}
                         } else if data.scope == .sources {
                             HStack {
@@ -1225,11 +1336,11 @@ private struct Panel: View {
                             line
                             if data.hasGroup("google") || data.hasGroup("openai") {
                                 if data.hasGroup("google"){accountsSection("google");line};if data.hasGroup("openai"){accountsSection("openai");line}
-                                Text(tr("每组只刷新选中账号。添加后在独立 Chrome 登录官网，再点核对。登录资料仅保存在本机。"))
+                                Text(tr("每组只同步选中账号。自动模式会复用已打开的登录；手动模式请点核对。"))
                                     .font(.caption).foregroundStyle(ink.muted).fixedSize(horizontal:false,vertical:true).padding(.vertical,8);line
                             }
                             ForEach(data.catalog){s in connection(s);line}
-                            Text(tr("识别到客户端只代表本机装有该应用。请在这里打开的网页中登录，再点该行的刷新。不同入口不合计。"))
+                            Text(tr("安装客户端不代表已登录。需要验证时，完成后单独刷新对应来源。不同入口不合计。"))
                                 .font(.system(size:12)).foregroundStyle(ink.muted).padding(.vertical,12)
                         } else {
                         if data.scope == .api {
@@ -1243,7 +1354,7 @@ private struct Panel: View {
                                     if let r=data.reports[s.id],r.useful {section(s,r)} else {connection(s)}
                                     if s.id=="geminiAPI" {
                                         HStack(spacing:5){
-                                            Text(tr(data.reports[s.id]?.eligible.map{"AI Studio 可抵扣 "+$0+" · 不叠加"} ?? "AI Studio 抵扣额未核实")).font(.system(size:11.5)).foregroundStyle(ink.muted)
+                                            Text(tr(data.reports[s.id]?.eligible.map{"AI Studio 可抵扣 "+$0+" · 不叠加 · 截止日期未提供"} ?? "AI Studio 抵扣额未核实")).font(.system(size:11.5)).foregroundStyle(ink.muted)
                                             Spacer(minLength:2)
                                             Button(tr("查权益")){data.googlePanel=true;data.scope = .rewards}.controlSize(.small)
                                         }.padding(.bottom,8)
@@ -1293,10 +1404,10 @@ private struct Panel: View {
                     Text(tr(data.web && data.auto ? "权益 / 账单 15 分钟" : "未自动检查"))
                 } else if data.scope == .rewards {
                     Text(tr(!data.rewardRunning.isEmpty ? "正在检查活动…" : (data.latestReward.map {"活动检查于 "+stamp($0,"HH:mm:ss")} ?? "暂无数据"))).monospacedDigit();Spacer()
-                    Text(tr(!data.auto ? "手动 · 暂停自动领取" : data.web ? "每 5 分钟 · 网页 15 分钟" : "每 5 分钟")).help(tr("自动开关开启后按各自的下次检查时间运行"))
+                    Text(tr("仅手动操作"))
                 } else {
                     Text(tr(data.running.isEmpty ? (data.latest.map {"检查于 "+stamp($0,"HH:mm:ss")} ?? (data.auto ? "暂无数据" : "等待刷新")) : "正在刷新…")).monospacedDigit();Spacer()
-                    Text(tr(!data.auto ? "手动刷新" : data.web ? "每 5 分钟 · 网页 15 分钟" : "每 5 分钟")).help(tr("打开菜单时按需更新；未登录的来源降低检查频率"))
+                    Text(tr(!data.auto ? "手动刷新" : data.web ? "每 5 分钟 · 网页 15 分钟" : "每 5 分钟")).help(tr("打开菜单时按需更新；登录或验证后单独刷新该来源"))
                 }
             }.font(.system(size:11.5)).foregroundStyle(ink.muted).padding(.horizontal,18).frame(height:34).background(ink.chrome)
         }.frame(width:448,height:visibleHeight).foregroundStyle(ink.primary).background(ink.surface).tint(ink.teal)
@@ -1312,10 +1423,10 @@ private struct Panel: View {
                 Spacer(minLength:2)
                 if old { Text(tr(r.previousWindow==true ? "上次核对" : s.grant && r.stale==true ? "账单快照" : "旧数据")).font(.system(size:11.5)).foregroundStyle(ink.warning) }
                 else if let sub=r.sub,!sub.isEmpty {Text(tr(sub)).font(.system(size:11.5)).foregroundStyle(ink.muted).lineLimit(1).truncationMode(.middle).help(tr(sub))}
-                Rectangle().fill(ink.rule).frame(width:1,height:10).accessibilityHidden(true)
+                if old || r.sub?.isEmpty==false {Rectangle().fill(ink.rule).frame(width:1,height:10).accessibilityHidden(true)}
                 Text(stamp(r.date)).monospacedDigit().font(.system(size:11)).foregroundStyle(ink.muted).fixedSize()
                 if s.grant && data.scope == .api {
-                    Button {data.refresh(force:true,one:s.id)} label:{Image(systemName:"arrow.clockwise").font(.system(size:12)).frame(width:20,height:20).contentShape(Rectangle())}.buttonStyle(.plain).disabled(data.running.contains(s.id)).foregroundStyle(ink.teal).help(tr("刷新月赠金"))
+                    Button {data.refresh(force:true,one:s.id,align:true)} label:{Image(systemName:"arrow.clockwise").font(.system(size:12)).frame(width:20,height:20).contentShape(Rectangle())}.buttonStyle(.plain).disabled(data.running.contains(s.id)).foregroundStyle(ink.teal).help(tr("刷新月赠金"))
                 }
                 if s.url != nil { Button{data.open(s)}label:{Image(systemName:"arrow.up.right").font(.system(size:11,weight:.medium)).frame(width:18,height:20).contentShape(Rectangle())}.buttonStyle(.plain).foregroundStyle(ink.teal).help(data.language == .english ? "Open \(s.name) website" : "打开 \(s.name) 网页").accessibilityLabel(data.language == .english ? "Open \(s.name) website" : "打开 \(s.name) 网页") }
             }.frame(minHeight:20).help(tr(s.origin)+" · "+tr("读取于 "+stamp(r.date,"MM/dd HH:mm:ss")))
@@ -1325,13 +1436,21 @@ private struct Panel: View {
                 if s.grant {
                     ForEach(rows.indices,id:\.self){i in
                         if rows[i].unavailable==true {
-                            HStack {Text(tr(rows[i].label));Text(tr("已停用")).font(.system(size:11)).foregroundStyle(ink.muted);Spacer();Text(tr(rows[i].display)).monospacedDigit()}.font(.system(size:12.5)).foregroundStyle(ink.muted)
+                            VStack(alignment:.trailing,spacing:3){
+                                HStack {Text(tr(rows[i].label));Text(tr("已停用")).font(.system(size:11));Spacer();Text(tr(rows[i].display)).monospacedDigit()}.font(.system(size:12.5))
+                                Text(tr(rows[i].resetLabel(data.now))).font(.system(size:11.5))
+                            }.foregroundStyle(ink.muted)
                         } else {grantLine(rows[i],old:old)}
                     }
                 } else if s.id=="deepseek" {
-                    HStack(spacing:22){ForEach(rows.indices,id:\.self){i in
-                        HStack(alignment:.firstTextBaseline,spacing:6){Text(tr(rows[i].label)).foregroundStyle(ink.muted).font(.system(size:12));Text(tr(rows[i].display)).font(.system(size:16,weight:.semibold)).monospacedDigit().foregroundStyle(old ? ink.muted : rows[i].negative==true ? ink.tone(.critical) : ink.primary)}
-                    }}
+                    ForEach(rows.indices,id:\.self){i in
+                        HStack(alignment:.firstTextBaseline,spacing:6){
+                            Text(tr(rows[i].label)).foregroundStyle(ink.muted).font(.system(size:12))
+                            Text(tr(rows[i].display)).font(.system(size:16,weight:.semibold)).monospacedDigit().foregroundStyle(old ? ink.muted : rows[i].negative==true ? ink.tone(.critical) : ink.primary)
+                            Spacer()
+                            Text(tr(rows[i].resetLabel(data.now))).font(.system(size:11.5)).foregroundStyle(ink.muted)
+                        }
+                    }
                 } else {ForEach(rows.indices,id:\.self){i in QuotaLine(language:data.language,row:rows[i],now:data.now,old:old,ink:ink)}}
             }
             if let parts=r.parts, !parts.isEmpty {usageParts(parts)}
@@ -1349,6 +1468,7 @@ private struct Panel: View {
     private func netBalance(_ r:Report)->some View {
         HStack(spacing:8){
             Text(tr("API 净余额")).font(.system(size:12.5,weight:.medium))
+            if r.net != nil {Text(tr(r.useful ? "到期日见各笔赠金" : "截止日期未提供")).font(.system(size:11.5)).foregroundStyle(ink.muted)}
             Spacer()
             Text(tr(r.net ?? "待核实")).monospacedDigit().font(.system(size:r.net==nil ? 12.5 : 17,weight:.semibold))
                 .foregroundStyle(r.previousWindow==true || r.stale==true || r.net==nil || data.now.timeIntervalSince(r.date)>975 ? ink.muted : r.net?.hasPrefix("-")==true ? ink.tone(.critical) : ink.primary)
@@ -1380,14 +1500,14 @@ private struct Panel: View {
                 }
             }
             if n != nil && !blocked {LevelBar(percent:n,level:level,ink:ink)}
-            if data.scope == .api && !expired {
-                HStack{
+            HStack{
+                if data.scope == .api && !expired {
                     if row.unavailable == true, let status=row.grantStatus {Text(tr(status))}
                     else if let spent=row.spent {Text(tr((row.label.contains("共享") ? "已抵扣 " : "已用 ")+spent))}
-                    Spacer()
-                    if let end=row.endDate { Text(tr(end.replacingOccurrences(of:"-",with:"/")+" 到期")) }
-                }.font(.system(size:11.5)).monospacedDigit().foregroundStyle(ink.muted)
-            }
+                }
+                Spacer()
+                Text(tr(row.resetLabel(data.now)))
+            }.font(.system(size:11.5)).monospacedDigit().foregroundStyle(ink.muted)
         }.help(tr(row.startDate.map{"发放日期："+$0} ?? "按账单中已发放的赠金显示"))
     }
     private func usageParts(_ parts:[Metric])->some View {
@@ -1416,7 +1536,7 @@ private struct Panel: View {
         let success = s.grant ? (allInactive ? "所列赠金均已停用" : item?.rows?.first?.display ?? "已读取赠金") : shared ? "本周剩余 "+(item?.rows?.first?.display ?? "—") : "已读取额度"
         let state=ready ? (item?.previousWindow==true ? "上次核对 · 请刷新" : s.grant && item?.stale==true ? "已打开页快照 · "+success : old || item?.rows?.first?.expired(data.now)==true ? "数据已过期" : success) : item?.error ?? "等待检查"
         let symbol = ready && !old ? (someInactive ? "exclamationmark.circle" : "checkmark.circle.fill") : (item?.absent == true ? "circle.dashed" : "exclamationmark.circle")
-        let problemText = s.id=="grokWeb" && state.contains("未登录") ? "网页未登录 · 余额未知" : state
+        let problemText = item?.authRequired==true && state != "同步已暂停，验证后单独刷新" ? state+" · 已暂停同步" : state
         let detail = s.grant && !ready ? "待核对 · "+problemText : problemText
         return HStack(spacing:8){
             Image(systemName:symbol).foregroundStyle(ready && !old && !someInactive ? ink.teal : ink.muted).font(.system(size:15)).accessibilityHidden(true)
@@ -1431,11 +1551,11 @@ private struct Panel: View {
             }.help([tr(s.origin),detected].filter{!$0.isEmpty}.joined(separator:" · "))
             Spacer(minLength:2)
             if s.url != nil || (s.command != nil && !ready) {
-                let action=s.url != nil ? (s.browser && state.contains("登录") ? "去登录" : "打开网页") : "复制登录命令"
+                let action=s.url != nil ? (s.browser && item?.authRequired==true ? "去登录" : "打开网页") : "复制登录命令"
                 Button(tr(action)){data.open(s)}.controlSize(.small).help(s.command ?? s.url ?? "").accessibilityLabel(tr(s.name)+" · "+tr(action))
             }
             if loading {ProgressView().controlSize(.small).frame(width:23)}
-            else {Button{data.refresh(force:true,one:s.id)}label:{Image(systemName:"arrow.clockwise").font(.system(size:13)).frame(width:23,height:27).contentShape(Rectangle())}.buttonStyle(.plain).foregroundStyle(ink.teal).help(tr("单独刷新 "+s.name)).accessibilityLabel(tr("刷新")+" "+s.name+" "+tr(s.scope.rawValue))}
+            else {Button{data.refresh(force:true,one:s.id,align:true)}label:{Image(systemName:"arrow.clockwise").font(.system(size:13)).frame(width:23,height:27).contentShape(Rectangle())}.buttonStyle(.plain).foregroundStyle(ink.teal).help(tr("单独刷新 "+s.name)).accessibilityLabel(tr("刷新")+" "+s.name+" "+tr(s.scope.rawValue))}
         }.padding(.vertical,9)
     }
     private func problem(_ s:Source)->some View {
@@ -1444,10 +1564,16 @@ private struct Panel: View {
             VStack(alignment:.leading,spacing:3){
                 HStack(spacing:6){Text(s.name).font(.system(size:13.5,weight:.medium));Text(tr(s.scope.rawValue)).font(.system(size:11.5)).foregroundStyle(ink.muted)}
                 Text(tr(loading ? "检查中…" : msg)).font(.system(size:12)).foregroundStyle(ink.muted)
+                if !loading && data.reports[s.id]?.authRequired==true && msg != "同步已暂停，验证后单独刷新" {
+                    Text(tr("已暂停同步")).font(.system(size:11)).foregroundStyle(ink.warning)
+                }
             }.help(tr(s.origin))
             Spacer()
             if !loading && (s.url != nil || s.command != nil){
                 Button(tr(s.url != nil ? "打开网页" : "复制登录命令")){data.open(s)}.controlSize(.small).help(s.command ?? s.url ?? "")
+            }
+            if !loading && data.reports[s.id]?.authRequired==true {
+                Button(tr("核对")){data.refresh(force:true,one:s.id,align:true)}.controlSize(.small).accessibilityLabel(tr("单独刷新 "+s.name))
             }
         }.padding(.vertical,9)
     }
@@ -1493,7 +1619,8 @@ private struct Panel: View {
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool{if !popover.isShown{toggle()};return false}
     @objc private func toggle(){
         if popover.isShown {popover.performClose(nil);return}
-        guard let b=item.button else{return};monitor.now=Date();if monitor.auto{if monitor.scope == .rewards && monitor.googlePanel {monitor.showGoogle()};monitor.refresh(opening:true)}
+        guard let b=item.button else{return};monitor.now=Date();monitor.updateCheckInDay(monitor.now)
+        if monitor.auto{if monitor.scope == .rewards && monitor.googlePanel {monitor.showGoogle()};monitor.refresh(opening:true)}
         popover.show(relativeTo:b.bounds,of:b,preferredEdge:.minY);popover.contentViewController?.view.window?.makeKey()
     }
     private func verify(_ n:Int){
@@ -1518,7 +1645,7 @@ private struct Panel: View {
                         DispatchQueue.main.asyncAfter(deadline:.now()+0.65){
                             self.save("benefits-light")
                             if self.monitor.audit || CommandLine.arguments.contains("--verify-layout") {self.finishAudit();return}
-                            self.monitor.ensureRewards(force:true);self.verifyRewards(0)
+                            self.verifyRewards()
                         }
                     }
                 }
@@ -1531,10 +1658,7 @@ private struct Panel: View {
         if popover.isShown {item.button?.performClick(nil)}
         save("closed");qaFolder=nil;popover.behavior = .transient;monitor.audit=false
     }
-    private func verifyRewards(_ n:Int){
-        if (!monitor.rewardRunning.isEmpty || !monitor.rewardLoaded) && n<300 {
-            DispatchQueue.main.asyncAfter(deadline:.now()+0.5){self.verifyRewards(n+1)};return
-        }
+    private func verifyRewards(){
         self.monitor.googlePanel=false;self.monitor.scope = .rewards
         DispatchQueue.main.asyncAfter(deadline:.now()+0.45){
             self.save("rewards-light");self.monitor.scope = .all
@@ -1565,8 +1689,8 @@ private struct Panel: View {
             report[key]=monitor.reports[key]?.rows?.map{[$0.label,$0.display,$0.endDate ?? $0.resetLabel(Date())].joined(separator:" ")} ?? []
         }
         report["rewards"]=monitor.rewards.map{$0.id+" | "+$0.state+" | "+$0.detail}
-        report["rewardAuto"]=monitor.rewardAuto.mapValues{$0 ? "on" : "off"}
-        report["grokWebRows"]=monitor.reports["grokWeb"]?.rows?.map{$0.label+" "+$0.display} ?? []
+        report["rewardAuto"]=false
+        report["grokWebRows"]=monitor.reports["grokWeb"]?.rows?.map{$0.label+" "+$0.display+" "+$0.resetLabel(Date())} ?? []
         report["grokUsage"]=monitor.reports["grokWeb"]?.parts?.map{$0.label+" "+$0.display} ?? []
         report["grokCLI"]=monitor.reports["grok"]?.rows?.map{$0.label+" "+$0.display+" "+$0.resetLabel(Date())} ?? []
         try? JSONSerialization.data(withJSONObject:report,options:[.prettyPrinted,.sortedKeys]).write(to:folder.appendingPathComponent(label+".json"),options:.atomic)

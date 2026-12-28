@@ -11,6 +11,7 @@
 !/grants.mjs
 !/profiles.mjs
 !/quota.mjs
+!/deadlines.mjs
 !/rewards.mjs
 !/test.mjs
 !/package.sh

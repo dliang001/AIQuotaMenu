@@ -1,5 +1,11 @@
 # 变更记录 / Changelog
 
+## 未发布 / Unreleased
+
+- 自动同步仅访问授权来源，登录或验证受阻时按来源暂停并记住状态。独立账号可单独允许后台复用。 / Auto sync pauses challenged sources individually and supports opt-in reuse of dedicated sessions.
+- 区分重置、预计重置和到期，修复 Grok 周额度日期缺失。 / Quota deadlines distinguish resets, estimates and expiry, including the Grok weekly reset.
+- 桌面签到改为当日提示和单项操作；旧定时领取规则失效。 / Desktop check-ins use daily reminders and explicit actions. Legacy scheduled claims no longer run.
+
 ## 2026-12-20 · 开源与社区 / Open source and community
 
 本次为仓库与文档更新，应用仍为 2.0 Beta 2，没有发布新安装包。
