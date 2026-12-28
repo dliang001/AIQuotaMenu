@@ -2,12 +2,14 @@
 import {test} from 'node:test';
 import {once} from 'node:events';
 import {spawn,execFileSync} from 'node:child_process';
-import {requests,ownsListener,releaseChild,validEndpoint,clickBonus} from './rewards.mjs';
+import {requests,ownsListener,releaseChild,validEndpoint,clickBonus,readDaily} from './rewards.mjs';
 
 test('Blank commands are inert; no implicit all-account scan or claim',()=>{
   for(const argv of [[],['claim'],['status'],['auto','workbuddyDaily'],['status','--allow=zcodeRewards','zcodeRewards'],['claim','workbuddyDaily','minimaxDaily'],['bad','zcodeRewards'],['claim','constructor']]) assert.deepEqual(requests(argv),[]);
   assert.deepEqual(requests(['status','workbuddyDaily']),[{id:'workbuddyDaily',claim:false}]);
-  assert.deepEqual(requests(['auto','--allow=minimaxDaily','workbuddyDaily','minimaxDaily']),[{id:'minimaxDaily',claim:true}]);
+  assert.deepEqual(requests(['auto','--allow=minimaxDaily','workbuddyDaily','minimaxDaily']),[]);
+  assert.deepEqual(requests(['status','workbuddyDaily','minimaxDaily']),[]);
+  assert.deepEqual(requests(['auto','--allow=workbuddyDaily','workbuddyDaily']),[]);
   assert.deepEqual(requests(['claim','zcodeRewards']),[{id:'zcodeRewards',claim:true}]);
   assert.equal(execFileSync(process.execPath,['quota.mjs','--menu'],{encoding:'utf8'}),'');
   assert.deepEqual(JSON.parse(execFileSync(process.execPath,['rewards.mjs','claim'],{encoding:'utf8'})).items,[]);
@@ -34,6 +36,24 @@ test('Cleanup leaves a second real process running; no double signal',{timeout:1
     assert.equal(releaseChild(child),false);assert.equal(other.kill(0),true);
   }finally{for(const p of [other,child]) if(p.exitCode===null&&p.signalCode===null)p.kill('SIGTERM')}
 });
+test('Daily receipts must come from the visible check-in panel, never chats, promos or ambiguous buttons',()=>{
+ const node=(innerText,disabled=false,visible=true)=>({innerText,disabled,getClientRects:()=>visible?[1]:[],getAttribute:()=>null});
+ const status=(kind,panels,buttons)=>rendered(readDaily,'https://example.invalid','今日已签到\nClaimed today\n领取',[kind],{
+  querySelectorAll:q=>q==='.daily-checkin'||q==='.mavis-popover'?panels:buttons
+ });
+ for(const [kind,action] of [['mini','签到'],['work','领取积分']]){
+  assert.equal(status(kind,[],[]).checked,false);
+  assert.equal(status(kind,[node('今日已签到',false,false)],[]).checked,false);
+  assert.equal(status(kind,[node('今日已签到')],[]).checked,true);
+  assert.equal(status(kind,[],[node(action)]).claimable,true);
+  assert.equal(status(kind,[],[node(action,true)]).claimable,false);
+  assert.equal(status(kind,[],[node('购买后领取')]).claimable,false);
+  assert.equal(status(kind,[node('今日已签到')],[node(action)]),null);
+  assert.equal(status(kind,[],[node(action),node(action)]),null);
+ }
+ assert.equal(status('mini',[node('本轮已连续签到 5 天')],[node('签到')]).streak,'5');
+ assert.equal(status('work',[],[node('已领取',true)]).checked,true);
+});
 test('Only unambiguous, explicitly labelled rewards; reject paid and conditional actions',()=>{
   const check=(kind,labels,context='')=>{
     let count=0;const document={querySelectorAll:()=>labels.map(innerText=>({innerText,getClientRects:()=>[1],getAttribute:()=>null,closest:()=>null,parentElement:{innerText:context},click(){count++}}))};
@@ -44,7 +64,7 @@ test('Only unambiguous, explicitly labelled rewards; reject paid and conditional
   assert.equal(check('zcode',['领取'],'同意条款并绑定'),0);assert.equal(check('zcode',['Claim'],'Start trial'),0);
 });
 import assert from 'node:assert/strict';
-import {parseWeb,parseCodex,parseKimi,parseAgy,parsePanel,workSummary,discover,matchingSite,parseGrokCLI,parseGrokDashboard,mediaRows,parseChatGPTUsage,inspectChatGPTUsage} from './quota.mjs';
+import {inspect,needsSignIn,parseWeb,parseCodex,parseKimi,parseAgy,parsePanel,workSummary,discover,matchingSite,parseGrokCLI,parseGrokDashboard,mediaRows,parseChatGPTUsage,inspectChatGPTUsage} from './quota.mjs';
 import {describeBenefits,inspectBenefits,playPage,dollars,portals} from './benefits.mjs';
 import {inspectGrants,parseGrants} from './grants.mjs';
 const dateForTest=new Date(2032,11,18,12);
@@ -65,10 +85,10 @@ test('OpenAI Platform Received/State/Balance/Expires rows remain visible when In
 });
 test('ChatGPT web uses explicit left percentage and labels shared Codex allowance',()=>{
  const a=parseChatGPTUsage({windows:[{key:'weekly',percent:0,relativeResetSeconds:266400},{key:'5h',percent:26,relativeResetSeconds:3600}],plan:'ChatGPT Pro 50',shared:true,creditsRemaining:'0'},1986940800);
- assert.deepEqual(a.rows,[{label:'每周共享',percent:0,reset:undefined,resetText:'3 天 2 小时后'},{label:'5 小时',percent:26,reset:undefined,resetText:'1 小时后'},{label:'网页点数',value:'0 点'}]);
+ assert.deepEqual(a.rows,[{label:'每周共享',percent:0,reset:1987207200,estimated:true},{label:'5 小时',percent:26,reset:1986944400,estimated:true},{label:'网页点数',value:'0 点'}]);
  assert.equal(a.sub,'Pro 50 · 与 Codex 共用');assert.equal(a.note,'');
  assert.throws(()=>parseChatGPTUsage({login:true},1),/未登录/);assert.throws(()=>parseChatGPTUsage({challenge:true},1),/完成验证/);assert.throws(()=>parseChatGPTUsage({windows:[]},1));
- assert.deepEqual(parseChatGPTUsage({windows:[{key:'weekly',percent:100}],plan:'ChatGPT Plus',shared:false},1).rows,[{label:'每周',percent:100,reset:undefined,resetText:''}]);
+ assert.deepEqual(parseChatGPTUsage({windows:[{key:'weekly',percent:100}],plan:'ChatGPT Plus',shared:false},1).rows,[{label:'每周',percent:100,reset:undefined}]);
 });
 test('Google grants show only monthly developer credits, not expired, annual or Gemini-specific promos',()=>{
  const r=parseGrants({grants:[monthly,{...monthly,kind:'annual'},{...monthly,kind:'gemini'},{...monthly,status:'Expired'},{...monthly,status:'Pending'},{...monthly,end:'2032-12-17'},{...monthly,start:'2032-12-19'}]},'geminiAPI',dateForTest);
@@ -169,7 +189,7 @@ test('Kimi monthly total is not duplicated with its Code share',()=>{
 import {runInNewContext} from 'node:vm';
 function rendered(fn,url,innerText,args=[],dom={}){
  const document={title:'',body:{innerText},querySelector:()=>null,querySelectorAll:()=>[],...dom};
- return runInNewContext(`(${fn.toString()})(...args)`,{document,location:new URL(url),URL,args,getComputedStyle:()=>({visibility:'visible'})});
+ return runInNewContext(`(${fn.toString()})(...args)`,{document,location:new URL(url),URL,args,performance:{now:()=>12000},getComputedStyle:()=>({visibility:'visible'})});
 }
 test('Translated Platform headings, inactive state and suffixed 美元 are recognized without treating lifetime progress as cash',()=>{
  const el=innerText=>({innerText});
@@ -232,9 +252,25 @@ test('Multiple Chrome profiles: billing anchors win over unrelated pages; ambigu
 });
 test('No background window activation or navigation in a mismatched profile; only owned hidden targets close',async()=>{
  const calls=[];const tab={type:'page',targetId:'user',browserContextId:'B',url:portals.overview};
- const c={close(){},async call(m,p){calls.push([m,p]);if(m==='Target.getTargets')return {targetInfos:[tab]};if(m==='Target.createTarget')return {targetId:'helper'};if(m==='Target.getTargetInfo')return {targetInfo:{targetId:'helper',browserContextId:'A'}}}};
+ let seq=0;
+ const c={close(){},async call(m,p){calls.push([m,p]);if(m==='Target.getTargets')return {targetInfos:[tab]};if(m==='Target.createTarget')return {targetId:'helper'+(++seq)};if(m==='Target.getTargetInfo')return {targetInfo:{targetId:p.targetId,browserContextId:'A'}}}};
  const r=await routeProfiles(c,['chatgpt'],false);assert.throws(()=>r.client('openai'),/窗口不同/);await r.close();
- assert.ok(!calls.some(([m])=>m==='Page.navigate'||m==='Target.activateTarget'));assert.deepEqual(calls.filter(([m])=>m==='Target.closeTarget').map(([,p])=>p.targetId),['helper']);
+ assert.ok(!calls.some(([m])=>m==='Page.navigate'||m==='Target.activateTarget'));
+ assert.deepEqual(calls.filter(([m])=>m==='Target.closeTarget').map(([,p])=>p.targetId),['helper1','helper2']);
+});
+test('A supported Chrome profile can sync without activation, with every blank verified',async()=>{
+ const calls=[],contexts=new Map(),closed=[];
+ const c={close(){},async call(m,p){calls.push(m);
+  if(m==='Target.getTargets')return {targetInfos:[{type:'page',targetId:'user',browserContextId:'B',url:portals.overview}]};
+  if(m==='Target.createTarget'){assert.equal(p.url,'about:blank');assert.ok(p.hidden&&p.background);const targetId='hidden'+contexts.size;contexts.set(targetId,p.browserContextId||'A');return {targetId}}
+  if(m==='Target.getTargetInfo')return {targetInfo:{targetId:p.targetId,browserContextId:contexts.get(p.targetId)}};
+  if(m==='Target.closeTarget')closed.push(p.targetId);
+ }};
+ const route=await routeProfiles(c,['chatgpt','openaiAPI']);
+ const client=route.client('openai');for(let i=0;i<2;i++){
+  const t=await client.call('Target.createTarget',{url:'about:blank',hidden:true,background:true});assert.equal(contexts.get(t.targetId),'B');
+ }
+ await route.close();assert.ok(!calls.includes('Target.activateTarget'));assert.deepEqual(closed,[...contexts.keys()]);
 });
 import {benefitPage,summarizeAccounts} from './benefits.mjs';
 import {chooseProfile,slotExpression,accountSlot,accountURL} from './profiles.mjs';
@@ -284,7 +320,7 @@ test('Portal calendar, not the shell time zone, determines the month',()=>{
  assert.match(describeBenefits({one:{zone:'UTC'},dev,now}).periodNote,/1 月批次/);
 });
 
-import {requestFor,sessionPath} from './accounts.mjs';
+import {requestFor,sessionPath,loginObserver,syncAccount} from './accounts.mjs';
 test('No Google membership signals: never count default navigation links as a verified account',()=>{
  const r=describeBenefits({one:null,dev:null,perks:null,points:null});
  assert.equal(r.stale,true);assert.match(r.error,/未读到/);assert.deepEqual(r.rows,[]);
@@ -304,4 +340,100 @@ test('Manual account pipe permits only its own sources, never arbitrary URLs, CL
  for(const ids of [[],['codex'],['gemini','chatgpt'],['deepseek'],['claim'],['--align']])assert.equal(requestFor('google',{action:'read',job,ids}),null);
  for(const req of [{action:'open',key:'googleBenefits'},{action:'open',key:'https://other.invalid/'},{action:'read',ids:['chatgpt']},{action:'eval'},{action:'open',key:'studio'}])assert.equal(requestFor('openai',req),null);
  assert.equal(requestFor('google',{action:'open',key:'openaiAPI'}),null);
+});
+
+import {epoch,windowEnd,resetHint} from './deadlines.mjs';
+test('Grok billing DOM selects the weekly reset, not renewal or monthly spend; no invented hour',async()=>{
+ const origin='https://grok.com';
+ const extract=async text=>{
+  const attrs={'aria-label':'Weekly included usage','aria-valuenow':'32','aria-valuemax':'100','aria-valuetext':'32% used'};
+  const bar={getAttribute:k=>attrs[k],parentElement:{innerText:'32% used',parentElement:{innerText:text,parentElement:{innerText:text+'\nResets Mar 1, 2032 (UTC) · Set monthly limit'}}}};
+  const data=await rendered(inspect,origin+'/dashboard/billing','',[ 'grokWeb',origin,true],{querySelectorAll:s=>s==='[aria-valuenow][aria-label]'?[bar]:[]});
+  return parseWeb(data,'grokWeb').rows[0];
+ };
+ const row=await extract('Renews May 10, 2033\nResets Mar 3, 2032 (UTC)\nWeekly included usage');
+ assert.equal(row.resetDate,'2032-03-03');assert.equal(row.resetZone,'UTC');assert.equal(row.reset,undefined);assert.equal(row.percent,68);
+ assert.equal((await extract('每周用量\n将于 2032年3月3日 重置')).resetDate,'2032-03-03');
+ for(const text of ['Renews Mar 12, 2032','Resets Mar 2, 2032\nResets Mar 4, 2032','Resets Feb 31, 2032'])assert.equal((await extract(text)).resetDate,undefined);
+});
+test('Window timestamps accept provider seconds, milliseconds and ISO but reject malformed instants',()=>{
+ for(const n of ['1987027200','1987027200000',{seconds:'1987027200'},1987027200000,'2032-12-19T08:00:00+08:00'])assert.equal(epoch(n),1987027200);
+ for(const n of ['2032-02-31T01:00:00Z','2032-12-19','01/03','Jan 5','not a time',null,0,-1,Infinity])assert.equal(epoch(n),undefined);
+ assert.deepEqual(windowEnd('2032-12-19'),{resetDate:'2032-12-19'});
+ const config={currentPeriod:{type:'USAGE_PERIOD_TYPE_WEEKLY'},creditUsagePercent:0,billingPeriodEnd:'2033-01-01T00:00:00Z'};
+ assert.equal(parseGrokCLI({config}).rows[0].reset,undefined);
+ config.currentPeriod.end={seconds:'1987027200'};assert.equal(parseGrokCLI({config}).rows[0].reset,1987027200);
+});
+test('Provider date hints preserve precision, scope and time zone; relative estimates use capture time',()=>{
+ assert.deepEqual(resetHint(['Resets in 1 day 3 hours 5 minutes'],100),{reset:97600,estimated:true});
+ assert.deepEqual(resetHint(['重置时间：2032年12月19日17:00']),{resetDate:'2032-12-19',resetText:'17:00'});
+ assert.deepEqual(resetHint(['2032年12月19日重置']),{resetDate:'2032-12-19'});
+ assert.deepEqual(resetHint(['Resets Dec 19, 2032 at 12:00 AM (UTC)']),{reset:1987027200});
+ assert.deepEqual(resetHint(['Resets at 7:45 PM']),{resetText:'19:45'});
+ assert.deepEqual(resetHint(['Resets Feb 30, 2034','Renews Jan 1, 2031','Resets at 22:65']),{});
+ const p=parsePanel(['Weekly limit','17% used','5 小时用量','重置时间：2032-12-20','已使用 50%'],'kimiWeb');
+ assert.equal(p.rows[0].resetDate,undefined);assert.equal(p.rows[1].resetDate,'2032-12-20');
+ const rows=workSummary([{unit:'credits',total:20,left:1,cycleEnd:'2032-12-19'},{unit:'credits',total:30,left:2,cycleEnd:'2033-01-01'}]).rows;
+ assert.deepEqual(rows.map(r=>r.resetDate),['2032-12-19','2032-12-19','2033-01-01','2033-01-01']);
+});
+test('Absolute ChatGPT resets and media deadlines stay with the right window',()=>{
+ const d=rendered(inspectChatGPTUsage,'https://chatgpt.com/settings/usage','Plan limits\n5-hour limit\n12% left\nWeekly limit\nResets Jan 2, 2033 (UTC)\n62% left\nCredits\nResets Jan 3, 2033');
+ const rows=parseChatGPTUsage(d).rows;
+ assert.equal(rows[0].resetDate,undefined);assert.equal(rows[1].resetDate,'2033-01-02');assert.equal(rows[1].resetZone,'UTC');
+ const media=mediaRows(['5 videos remaining\nResets Dec 20, 2032','图片剩余 2 张\n重置：2032-12-19']);
+ assert.deepEqual(media.map(x=>x.resetDate),['2032-12-19','2032-12-20']);
+ assert.ok(mediaRows(['5 videos remaining\n2 images remaining\nResets Jan 1, 2033']).every(x=>!x.resetDate));
+ assert.deepEqual(resetHint(['将于2033年1月1日','Renews Dec 20, 2032']),{});
+ assert.equal(mediaRows(['5 videos remaining\nResets Dec 20, 2032','5 videos remaining\nResets Dec 19, 2032'])[0].resetDate,undefined);
+ const relative=rendered(inspectChatGPTUsage,'https://chatgpt.com/settings/usage','Plan limits\nWeekly limit\nResets in 1 day 3 hours 5 minutes\n62% left');
+ assert.deepEqual(parseChatGPTUsage(relative,100).rows[0],{label:'每周',percent:62,reset:97600,estimated:true});
+});
+test('A Google grant expiry belongs to its own card, not the cohort or an unrelated promotion',()=>{
+ const card={innerText:"October '32\nRemaining balance: $12.00\nExpires on Dec 20, 2032",querySelectorAll:()=>[]};
+ const title={innerText:'$16 monthly Gen AI & Cloud credits',getClientRects:()=>[1],closest:()=>card};
+ const dev=rendered(inspectBenefits,portals.dev,'Offer expires Jan 1, 2035',['dev',portals.dev],{querySelectorAll:()=>[title]});
+ const points=rendered(inspectBenefits,portals.points,'AI credits activity\nAI credits\n1,500\nResets Jan 2, 2033',['points',portals.points]);
+ const a=describeBenefits({dev,points});
+ assert.equal(a.rows[0].endDate,'2032-12-20');assert.equal(a.rows.find(x=>x.target==='points').resetDate,'2033-01-02');
+ assert.equal(describeBenefits({dev:{monthly:[{total:'16',balance:'12',month:"October '32"}]}}).rows[0].endDate,undefined);
+});
+test('WorkBuddy server login denial is definitive and is not polled away by the SPA grace period',async()=>{
+ let calls=0;
+ const ctx={location:new URL('https://www.workbuddy.cn/profile/plans-usage'),URL,AbortSignal,window:{},
+  document:{title:'',readyState:'complete',body:{innerText:'WorkBuddy plans and usage'},querySelectorAll:()=>[]},
+  fetch:async()=>{calls++;return {status:401,ok:false}}};
+ const read=()=>runInNewContext(`(${inspect.toString()})('workbuddy',location.origin,true)`,ctx);
+ const denial=await read();assert.equal(denial.definitive,true);assert.throws(()=>parseWeb(denial,'workbuddy'),/未登录/);
+ await read();assert.equal(calls,1);
+});
+test('Distinct grant expiry, unknown expiry and reset passes keep independent deadlines',()=>{
+ const base={kind:'platform',start:'Dec 02, 2032',status:'Active',balance:'$2.00 / $3.00'};
+ const r=parseGrants({grants:[{...base,end:'Never'},{...base,end:'-'}]},'openaiAPI',dateForTest);
+ assert.equal(r.rows[0].noExpiry,true);assert.equal(r.rows[1].noExpiry,undefined);
+ const expiresAt=Math.floor(Date.now()/1000)+86400;
+ const pass={resetType:'codexRateLimits',status:'available',expiresAt};
+ const rows=parseCodex({rateLimitResetCredits:{availableCount:4,credits:[pass,pass,{...pass,expiresAt:expiresAt+50}]}}).rows;
+ assert.deepEqual(rows.map(x=>[x.value,x.expires]),[['2 次',expiresAt],['1 次',expiresAt+50],['1 次',undefined]]);
+ const calendar=parseCodex({rateLimitResetCredits:{availableCount:1,credits:[{...pass,expiresAt:'2099-01-01'}]}}).rows[0];
+ assert.equal(calendar.endDate,'2099-01-01');assert.equal(calendar.expires,undefined);
+});
+test('Only definitive login and verification failures pause background checks',()=>{
+ for(const error of ['请在账单页完成浏览器验证','此 Chrome 未登录','CLI 未授权 · 已配置代理','凭据已过期','需重新登录','浏览器会话未确认'])assert.ok(needsSignIn({error}));
+ for(const error of ['已登录，需在用量页查看','未连接 Chrome 9222','读取受限，稍后再试','查询超时','页面未返回额度'])assert.ok(!needsSignIn({error}));
+ assert.ok(needsSignIn({stale:true,authRequired:true}));
+});
+test('Only a tracked sign-in return can trigger one refresh. Background requests cannot open web links or other sources',async()=>{
+ let signals=0;const w=loginObserver('google',()=>signals++);
+ w.track({targetId:'owned',url:'https://gemini.google.com/'});
+ for(const url of ['https://accounts.google.com/signin','https://gemini.google.com/'])w.observe({targetId:'hidden',url});
+ w.observe({targetId:'owned',url:'https://accounts.google.com/signin'});
+ for(const url of ['https://gemini.google.com.evil.invalid/','http://gemini.google.com/','https://chatgpt.com/'])w.observe({targetId:'owned',url});
+ assert.equal(signals,0);
+ for(let n=0;n<2;n++)w.observe({targetId:'owned',url:'https://gemini.google.com/app'});
+ assert.equal(signals,1);
+ w.track({targetId:'billing',url:'about:blank'});
+ w.observe({targetId:'billing',url:'https://accounts.google.com/signin'});
+ w.observe({targetId:'billing',url:'https://console.cloud.google.com/billing'});
+ assert.equal(signals,2);
+ for(const ids of [['open'],['claim'],['--align'],['gemini','chatgpt']])await assert.rejects(syncAccount('openai','10000000-0000-4000-8000-000000000003',ids,()=>assert.fail('ran')),/invalid sources/);
 });

@@ -93,10 +93,10 @@ function usdPair(s){
  return [usd(parts[0]),usd(parts[1])];
 }
 function cash(n){return '$'+(n/100).toFixed(2)}
-function civilDate(v){
+export function civilDate(v){
  const s=String(v||'').trim();let y,m,d;
  const iso=s.match(/^(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?$/);
- const en=s.match(/^([A-Za-z]{3,9}) (\d{1,2}),? (\d{4})$/);
+ const en=s.match(/^(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?) (\d{1,2}),? (\d{4})$/i);
  if(iso){[,y,m,d]=iso.map(Number)}else if(en){y=+en[3];m='jan feb mar apr may jun jul aug sep oct nov dec'.split(' ').indexOf(en[1].slice(0,3).toLowerCase())+1;d=+en[2]}else return '';
  const dt=new Date(Date.UTC(y,m-1,d));if(y<2000||y>2200||dt.getUTCMonth()+1!==m||dt.getUTCDate()!==d||dt.getUTCFullYear()!==y)return '';
  return dt.toISOString().slice(0,10);
@@ -128,7 +128,7 @@ export function parseGrants(data,id,asOf=new Date()){
   if(google&&end&&end<today)continue;
   // For an active OpenAI grant an expiry must be understood. Historical Inactive rows
   // sometimes show '-' when deactivated; preserve their date/source values as-is.
-  const expirySpecified=item.end&&!/^(?:—|-|never|no expiry|无)$/i.test(item.end);
+  const expirySpecified=item.end&&!/^(?:—|-|never|no expiry|永久有效|永不过期|无)$/i.test(item.end);
   if(expirySpecified&&!end)continue;
   if(!status&&!end)continue;
   if(!inactive&&end&&end<today)continue;
@@ -144,6 +144,7 @@ export function parseGrants(data,id,asOf=new Date()){
   if(/^(used|consumed|depleted|exhausted|已用完)$/i.test(status)&&left!==0)continue;
   const label=google?'开发者月赠 · 共享':start?start.slice(5).replace('-','/')+' 赠金':'赠金';
   rows.push({label,value:`${cash(left)} / ${cash(total)}`,percent:100*left/total,amountLeft:cash(left),amountTotal:cash(total),spent:inactive?undefined:cash(total-left),endDate:end||undefined,startDate:start||undefined,grantStatus:status||undefined,unavailable:inactive||undefined});
+  if(/^(?:never|no expiry|永久有效|永不过期)$/i.test(item.end))rows.at(-1).noExpiry=true;
  }
  if(!rows.length)bad('未读到有效月赠金明细');
  if(google)rows.sort((a,b)=>(a.endDate||'').localeCompare(b.endDate||''));
